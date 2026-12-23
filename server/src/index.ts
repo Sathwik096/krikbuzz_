@@ -4,6 +4,7 @@ import { config } from './config';
 import { createPool } from './db';
 import { ensureSeed } from './seed';
 import { Simulator } from './simulator';
+import { WsHub } from './wsHub';
 
 async function main() {
   const pool = createPool(config.databaseUrl, { ssl: config.dbSsl });
@@ -19,6 +20,8 @@ async function main() {
   const simulators = new Map([[sim.matchId, sim]]);
   const app = createApp({ pool, jwtSecret: config.jwtSecret, simulators });
   const server = http.createServer(app);
+  const hub = new WsHub({ server, pool });
+  sim.on('ball', (ball) => hub.publish(ball));
 
   server.listen(config.port, () => {
     console.log(`Krikbuzz Live API listening on :${config.port}`);
@@ -31,6 +34,7 @@ async function main() {
   const shutdown = (signal: string) => {
     console.log(`${signal} received, shutting down`);
     sim.stop();
+    hub.close();
     server.close(() => {
       void pool.end().finally(() => process.exit(0));
     });

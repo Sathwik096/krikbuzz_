@@ -1,6 +1,8 @@
 import cors from 'cors';
 import express from 'express';
 import helmet from 'helmet';
+import fs from 'node:fs';
+import path from 'node:path';
 import type { Express } from 'express';
 import type { Pool } from './db';
 import { authRouter } from './auth';
@@ -30,6 +32,11 @@ export function createApp({ pool, jwtSecret, simulators }: AppDeps): Express {
   app.use('/api/matches', matchesRouter(pool, jwtSecret, simulators));
 
   app.use('/api', notFound);
+  const clientDist = path.resolve(__dirname, '..', '..', 'client', 'dist');
+  if (fs.existsSync(clientDist)) {
+    app.use(express.static(clientDist));
+    app.get('*', (_req, res) => res.sendFile(path.join(clientDist, 'index.html')));
+  }
   app.use(errorHandler);
   return app;
 }

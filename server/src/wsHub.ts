@@ -1,0 +1,175 @@
+import type { Server as HttpServer } from 'node:http';
+import type { Duplex } from 'node:stream';
+import { WebSocket, WebSocketServer } from 'ws';
+import type { IncomingMessage } from 'node:http';
+import type { Pool } from './db';
+import { getBallsSince, getLastBall } from './ballsRepo';
+import { toWire, type Ball } from './types';
+
+const PING_INTERVAL_MS = 30_000;
+const SEND_BUFFER_LIMIT = 1024 * 1024;
+const RING_SIZE = 200;
+
+interface HubSocket extends WebSocket {
+  isAlive: boolean;
+  replaying: boolean;
+  matchId: string;
+  lastSent: number;
+  liveBuffer: Ball[];
+}
+
+export interface WsHubOptions {
+  server: HttpServer;
+  pool: Pool;
+}
+
+export class WsHub {
+  private readonly wss: WebSocketServer;
+  private readonly rooms = new Map<string, Set<HubSocket>>();
+  private readonly ring = new Map<string, Ball[]>();
+  private readonly pingTimer: NodeJS.Timeout;
+
+  constructor(private readonly opts: WsHubOptions) {
+    this.wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
+
+    opts.server.on('upgrade', (request, socket, head) => {
+      const url = new URL(request.url ?? '/', 'http://localhost');
+      if (url.pathname !== '/ws') {
+        socket.destroy();
+        return;
+      }
+      this.wss.handleUpgrade(request, socket as Duplex, head, (ws) => {
+        this.wss.emit('connection', ws, request);
+      });
+    });
+
+    this.wss.on('connection', (ws: WebSocket, request: IncomingMessage) => {
+      void this.connect(ws as HubSocket, request);
+    });
+
+    this.pingTimer = setInterval(() => {
+      for (const sockets of this.rooms.values()) {
+        for (const socket of sockets) {
+          if (!socket.isAlive) {
+            socket.close(1001, 'Ping timeout');
+            continue;
+          }
+          socket.isAlive = false;
+          socket.ping();
+        }
+      }
+    }, PING_INTERVAL_MS);
+    this.pingTimer.unref();
+  }
+
+  private async connect(socket: HubSocket, request: IncomingMessage): Promise<void> {
+    socket.isAlive = true;
+    socket.replaying = true;
+    socket.liveBuffer = [];
+    socket.lastSent = 0;
+
+    socket.on('pong', () => {
+      socket.isAlive = true;
+    });
+    socket.on('close', () => this.remove(socket));
+
+    const url = new URL(request.url ?? '/', 'http://localhost');
+    const matchId = url.searchParams.get('matchId')?.trim();
+    if (!matchId) {
+      socket.close(1008, 'matchId is required');
+      return;
+    }
+
+    const sinceParam = url.searchParams.get('since');
+    let since = 0;
+    if (sinceParam !== null) {
+      if (!/^\d+$/.test(sinceParam)) {
+        socket.close(1008, 'since must be a non-negative integer');
+        return;
+      }
+      since = Number(sinceParam);
+    } else {
+      const latest = await getLastBall(this.opts.pool, matchId);
+      since = latest?.seq ?? 0;
+    }
+
+    socket.matchId = matchId;
+    socket.lastSent = since;
+
+    let room = this.rooms.get(matchId);
+    if (!room) {
+      room = new Set();
+      this.rooms.set(matchId, room);
+    }
+    room.add(socket);
+
+    try {
+      const ring = this.ring.get(matchId);
+      const ringCanCover =
+        ring && ring.length > 0 && ring[0].seq <= since + 1 && ring.some((ball) => ball.seq > since);
+      const replay = ringCanCover
+        ? ring.filter((ball) => ball.seq > since)
+        : await getBallsSince(this.opts.pool, matchId, since);
+      for (const ball of replay) {
+        if (ball.seq > socket.lastSent) this.send(socket, JSON.stringify(toWireWithType(ball)), ball.seq);
+      }
+      socket.replaying = false;
+      for (const ball of socket.liveBuffer) {
+        if (ball.seq > socket.lastSent) this.send(socket, JSON.stringify(toWireWithType(ball)), ball.seq);
+      }
+      socket.liveBuffer = [];
+    } catch (err) {
+      console.error('[ws] replay failed', err);
+      socket.close(1011, 'Replay failed');
+    }
+  }
+
+  publish(ball: Ball): void {
+    let balls = this.ring.get(ball.matchId);
+    if (!balls) {
+      balls = [];
+      this.ring.set(ball.matchId, balls);
+    }
+    balls.push(ball);
+    if (balls.length > RING_SIZE) balls.splice(0, balls.length - RING_SIZE);
+
+    const payload = JSON.stringify(toWireWithType(ball));
+    const room = this.rooms.get(ball.matchId);
+    if (!room) return;
+    for (const socket of room) {
+      if (socket.readyState !== WebSocket.OPEN) continue;
+      if (socket.replaying) {
+        socket.liveBuffer.push(ball);
+      } else if (ball.seq > socket.lastSent) {
+        this.send(socket, payload, ball.seq);
+      }
+    }
+  }
+
+  private send(socket: HubSocket, payload: string, seq: number): void {
+    if (socket.readyState !== WebSocket.OPEN) return;
+    if (socket.bufferedAmount > SEND_BUFFER_LIMIT) {
+      socket.close(1013, 'Send buffer limit exceeded');
+      return;
+    }
+    socket.send(payload);
+    socket.lastSent = Math.max(socket.lastSent, seq);
+  }
+
+  private remove(socket: HubSocket): void {
+    if (!socket.matchId) return;
+    const room = this.rooms.get(socket.matchId);
+    if (!room) return;
+    room.delete(socket);
+    if (room.size === 0) this.rooms.delete(socket.matchId);
+  }
+
+  close(): void {
+    clearInterval(this.pingTimer);
+    this.wss.close();
+  }
+}
+
+function toWireWithType(ball: Ball) {
+  return toWire(ball);
+}
