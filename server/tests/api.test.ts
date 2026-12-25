@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import mysql from 'mysql2/promise';
+import type { RowDataPacket } from 'mysql2/promise';
 import request from 'supertest';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../src/app';
@@ -8,6 +9,7 @@ import { createPool } from '../src/db';
 import type { Pool } from '../src/db';
 import { ensureSeed } from '../src/seed';
 import { Simulator } from '../src/simulator';
+import { scoreCompletedOver } from '../src/predictions';
 import { seededRng } from './helpers';
 
 /**
@@ -21,6 +23,7 @@ describe.skipIf(!url)('API contract', () => {
   let pool: Pool;
   let sim: Simulator;
   let app: ReturnType<typeof createApp>;
+  const broadcastEvents: object[] = [];
   const secret = 'test-secret';
   const unique = Date.now();
   const fan = { email: `fan-${unique}@example.com`, password: 'secret123', name: 'Test Fan' };
@@ -42,7 +45,13 @@ describe.skipIf(!url)('API contract', () => {
     });
     sim = new Simulator(pool, { matchId: 'demo', intervalMs: 1000, oversPerInnings: 2, rng: seededRng(5) });
     await sim.init();
-    app = createApp({ pool, jwtSecret: secret, simulators: new Map([['demo', sim]]) });
+    app = createApp({
+      pool,
+      jwtSecret: secret,
+      simulators: new Map([['demo', sim]]),
+      moderateChat: async () => null,
+      broadcast: (_matchId, event) => broadcastEvents.push(event),
+    });
   });
 
   afterAll(async () => {
@@ -166,6 +175,114 @@ describe.skipIf(!url)('API contract', () => {
   describe('POST /api/matches/:id/simulate (admin only)', () => {
     it('401 without a token', async () => {
       expect((await request(app).post('/api/matches/demo/simulate')).status).toBe(401);
+    });
+    describe('predictions and leaderboard', () => {
+      it('locks predictions to the next unstarted over, scores once, and ranks fans', async () => {
+        const login = await request(app).post('/api/auth/login').send({ email: fan.email, password: fan.password });
+        const auth = { Authorization: `Bearer ${login.body.token}` };
+        const status = await request(app).get('/api/matches/demo/predictions').set(auth);
+        expect(status.status).toBe(200);
+        const target = status.body.target as { innings: number; over: number };
+
+        const created = await request(app)
+          .post('/api/matches/demo/predictions')
+          .set(auth)
+          .send({ ...target, bucket: '6-10' });
+        expect(created.status).toBe(201);
+        expect(created.body.prediction).toMatchObject({ ...target, bucket: '6-10', points: null });
+
+        const duplicate = await request(app)
+          .post('/api/matches/demo/predictions')
+          .set(auth)
+          .send({ ...target, bucket: '0-5' });
+        expect(duplicate.status).toBe(409);
+
+        const secondFan = await request(app)
+          .post('/api/auth/signup')
+          .send({ email: `second-${unique}@example.com`, password: 'secret123', name: 'Second Fan' });
+        const secondAuth = { Authorization: `Bearer ${secondFan.body.token}` };
+
+        let targetStarted = false;
+        for (let attempt = 0; attempt < 60; attempt++) {
+          const [rows] = await pool.query<RowDataPacket[]>(
+            `SELECT COUNT(*) AS deliveries FROM balls
+              WHERE match_id = ? AND innings_no = ? AND over_no = ?`,
+            ['demo', target.innings, target.over],
+          );
+          if (Number(rows[0].deliveries) > 0) {
+            targetStarted = true;
+            break;
+          }
+          await sim.bowl();
+        }
+        expect(targetStarted).toBe(true);
+
+        const locked = await request(app)
+          .post('/api/matches/demo/predictions')
+          .set(secondAuth)
+          .send({ ...target, bucket: '0-5' });
+        expect(locked.status).toBe(409);
+
+        let completed = false;
+        for (let attempt = 0; attempt < 60; attempt++) {
+          const [rows] = await pool.query<RowDataPacket[]>(
+            `SELECT
+               (SELECT COALESCE(SUM(is_legal), 0) FROM balls WHERE match_id = ? AND innings_no = ? AND over_no = ?) AS over_legal,
+               COALESCE(SUM(is_legal), 0) AS innings_legal,
+               COALESCE(SUM(is_wicket), 0) AS innings_wickets
+             FROM balls WHERE match_id = ? AND innings_no = ?`,
+            [ 'demo', target.innings, target.over, 'demo', target.innings ],
+          );
+          if (Number(rows[0].over_legal) >= 6 || Number(rows[0].innings_legal) >= 12 || Number(rows[0].innings_wickets) >= 10) {
+            completed = true;
+            break;
+          }
+          await sim.bowl();
+        }
+        expect(completed).toBe(true);
+
+        const scoring = await scoreCompletedOver(pool, 'demo', target.innings, target.over, 2);
+        expect(scoring.scored).toBe(true);
+        const [fanRows] = await pool.query<RowDataPacket[]>('SELECT id FROM users WHERE email = ?', [fan.email]);
+        const [predictionRows] = await pool.query<RowDataPacket[]>(
+          `SELECT points FROM predictions
+            WHERE match_id = ? AND user_id = ? AND innings_no = ? AND over_no = ?`,
+          ['demo', Number(fanRows[0].id), target.innings, target.over],
+        );
+        expect(predictionRows).toHaveLength(1);
+        expect([0, 3, 10]).toContain(Number(predictionRows[0].points));
+        const leaderboard = await request(app).get('/api/matches/demo/leaderboard');
+        expect(leaderboard.status).toBe(200);
+        expect(leaderboard.body.leaderboard[0]).toMatchObject({ name: fan.name });
+        expect(leaderboard.body.leaderboard[0].points).toBeGreaterThanOrEqual(0);
+      });
+    });
+
+    describe('fan chat', () => {
+      it('persists chat, blocks abusive text, and enforces 5 per 10 seconds', async () => {
+        const registration = await request(app)
+          .post('/api/auth/signup')
+          .send({ email: `chat-${unique}@example.com`, password: 'secret123', name: 'Chat Fan' });
+        const auth = { Authorization: `Bearer ${registration.body.token}` };
+
+        const blocked = await request(app).post('/api/matches/demo/chat').set(auth).send({ text: 'This is f.u.c.k.' });
+        expect(blocked.status).toBe(422);
+
+        for (let index = 0; index < 4; index++) {
+          const sent = await request(app).post('/api/matches/demo/chat').set(auth).send({ text: `Great shot ${index}` });
+          expect(sent.status).toBe(201);
+          expect(sent.body.message).toMatchObject({ userName: 'Chat Fan', text: `Great shot ${index}` });
+        }
+        expect(broadcastEvents.at(-1)).toMatchObject({ type: 'chat', userName: 'Chat Fan', text: 'Great shot 3' });
+
+        const limited = await request(app).post('/api/matches/demo/chat').set(auth).send({ text: 'One more message' });
+        expect(limited.status).toBe(429);
+        expect(Number(limited.headers['retry-after'])).toBeGreaterThan(0);
+
+        const history = await request(app).get('/api/matches/demo/chat?limit=10');
+        expect(history.status).toBe(200);
+        expect(history.body.messages.some((message: { userName: string }) => message.userName === 'Chat Fan')).toBe(true);
+      });
     });
     it('403 for a fan', async () => {
       const login = await request(app).post('/api/auth/login').send({ email: fan.email, password: fan.password });

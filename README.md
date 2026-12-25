@@ -1,14 +1,14 @@
 # Krikbuzz Live
 
 Real-time cricket match centre: live scoreboard, ball-by-ball feed, predictions, fan chat and AI.
-Status: **Day 1 done** (auth, data model, scorecard, ball simulator, REST). WebSocket hub is Day 2.
+Status: **Days 1-3 implemented** (auth, data model, simulator, REST/WebSocket live feed, predictions, leaderboard and fan chat). Configure `GROQ_API_KEY` to enable the optional AI chat classifier.
 
 ## Stack
-Node 20+, Express, TypeScript, MySQL 8 (`mysql2`), Vitest + Supertest. Client (React + Vite) comes on Day 2.
+Node 20+, Express, TypeScript, MySQL 8 (`mysql2`), Vitest + Supertest, WebSocket (`ws`), React + Vite.
 
 ## Run locally
 ```bash
-docker compose up -d                 # MySQL 8 on :3306 (db "krikbuzz", root/root)
+docker compose up -d                 # MySQL 8 on :3307 (db "krikbuzz", root/root)
 cd server
 cp .env.example .env                 # set JWT_SECRET, ADMIN_EMAIL, ADMIN_PASSWORD
 npm install
@@ -22,11 +22,13 @@ Anyone who signs up through the API is always a `fan`.
 ```bash
 cd server
 npm test                                                        # unit tests (no DB needed)
-TEST_DATABASE_URL=mysql://root:root@127.0.0.1:3306/krikbuzz_test npm test   # + API contract tests
+TEST_DATABASE_URL=mysql://root:root@127.0.0.1:3307/krikbuzz_test?allowPublicKeyRetrieval=true npm test   # + API tests; use a throwaway DB
 ```
 The contract tests **drop and recreate** the tables in `TEST_DATABASE_URL`. Use a throwaway database.
 
-## API (so far)
+For the client, run `npm install` in `client`, then `npm run dev` there (Vite proxies the API and WebSocket to port 3000). To serve its production build from Express, run `npm run build:all` in `server` before `npm run dev`.
+
+## API
 | Method | Path | Notes |
 |---|---|---|
 | GET | `/api/health` | `{ "status": "ok" }` |
@@ -38,6 +40,13 @@ The contract tests **drop and recreate** the tables in `TEST_DATABASE_URL`. Use 
 | GET | `/api/matches/:id/scorecard` | latest two innings, batters and bowlers |
 | GET | `/api/matches/:id/balls?since=<seq>` | `{ "balls": [...] }`, every ball after `seq`, in order |
 | POST | `/api/matches/:id/simulate` | admin only. Optional `{balls: 1..60}` |
+| GET | `/api/matches/:id/predictions` | Bearer token. Returns this fan's prediction target and current prediction |
+| POST | `/api/matches/:id/predictions` | Bearer token. `{innings,over,bucket}`; target must be the next unstarted over |
+| GET | `/api/matches/:id/leaderboard` | Ranked fans by points |
+| GET | `/api/matches/:id/chat?limit=50` | Latest chat messages |
+| POST | `/api/matches/:id/chat` | Bearer token. `{text}`; 1-500 chars, max 5 messages per 10 seconds |
+
+Chat always uses the local abuse blocklist. Set `GROQ_API_KEY` in `server/.env` to enable optional LLM moderation; classifier timeouts/errors fail open after the blocklist check.
 
 ## Data model decisions
 - `balls` has `UNIQUE(match_id, seq)`; `seq` only ever increases. The scorecard is always derived from `balls`, never from stored counters.

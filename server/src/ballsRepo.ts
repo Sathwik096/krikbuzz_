@@ -1,5 +1,5 @@
 import type { Pool } from './db';
-import type { RowDataPacket } from 'mysql2/promise';
+import type { PoolConnection, RowDataPacket } from 'mysql2/promise';
 import type { Ball, ExtraType } from './types';
 
 const COLS =
@@ -27,28 +27,52 @@ function rowToBall(r: RowDataPacket): Ball {
 }
 
 export async function insertBall(pool: Pool, b: Ball): Promise<void> {
-  await pool.query(
-    `INSERT INTO balls (${COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [
-      b.matchId,
-      b.seq,
-      b.innings,
-      b.over,
-      b.ballInOver,
-      b.batter,
-      b.nonStriker,
-      b.bowler,
-      b.runsBat,
-      b.extras,
-      b.extraType,
-      b.isLegal ? 1 : 0,
-      b.wicket ? 1 : 0,
-      b.wicket?.kind ?? null,
-      b.wicket?.playerOut ?? null,
-      b.commentary,
-      new Date(b.createdAt),
-    ],
-  );
+  await withMatchLock(pool, b.matchId, async (conn) => {
+    await conn.query(
+      `INSERT INTO balls (${COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        b.matchId,
+        b.seq,
+        b.innings,
+        b.over,
+        b.ballInOver,
+        b.batter,
+        b.nonStriker,
+        b.bowler,
+        b.runsBat,
+        b.extras,
+        b.extraType,
+        b.isLegal ? 1 : 0,
+        b.wicket ? 1 : 0,
+        b.wicket?.kind ?? null,
+        b.wicket?.playerOut ?? null,
+        b.commentary,
+        new Date(b.createdAt),
+      ],
+    );
+  });
+}
+
+/** Serialize operations that must not race with the first ball of an over. */
+export async function withMatchLock<T>(
+  pool: Pool,
+  matchId: string,
+  work: (conn: PoolConnection) => Promise<T>,
+): Promise<T> {
+  const conn = await pool.getConnection();
+  try {
+    await conn.beginTransaction();
+    const [matches] = await conn.query<RowDataPacket[]>('SELECT id FROM matches WHERE id = ? FOR UPDATE', [matchId]);
+    if (!matches.length) throw new Error(`Cannot lock unknown match "${matchId}"`);
+    const result = await work(conn);
+    await conn.commit();
+    return result;
+  } catch (err) {
+    await conn.rollback();
+    throw err;
+  } finally {
+    conn.release();
+  }
 }
 
 /** Every ball with seq > since, in order. `limit` is optional; omit it to get all of them. */

@@ -8,16 +8,21 @@ import type { Pool } from './db';
 import { authRouter } from './auth';
 import { errorHandler, notFound } from './http';
 import { matchesRouter } from './matches';
+import { chatRouter } from './chat';
+import type { ChatModerator } from './chat';
+import { predictionRouter } from './predictionRoutes';
 import type { Simulator } from './simulator';
 
 export interface AppDeps {
   pool: Pool;
   jwtSecret: string;
   simulators: Map<string, Simulator>;
+  broadcast?: (matchId: string, event: object) => void;
+  moderateChat?: ChatModerator;
 }
 
 /** Builds the Express app. No globals, so tests can inject their own pool and simulators. */
-export function createApp({ pool, jwtSecret, simulators }: AppDeps): Express {
+export function createApp({ pool, jwtSecret, simulators, broadcast, moderateChat }: AppDeps): Express {
   const app = express();
   app.disable('x-powered-by');
   app.use(helmet({ contentSecurityPolicy: false }));
@@ -30,6 +35,8 @@ export function createApp({ pool, jwtSecret, simulators }: AppDeps): Express {
 
   app.use('/api/auth', authRouter(pool, jwtSecret));
   app.use('/api/matches', matchesRouter(pool, jwtSecret, simulators));
+  app.use('/api/matches', predictionRouter(pool, jwtSecret, broadcast));
+  app.use('/api/matches', chatRouter(pool, jwtSecret, broadcast, moderateChat));
 
   app.use('/api', notFound);
   const clientDist = path.resolve(__dirname, '..', '..', 'client', 'dist');

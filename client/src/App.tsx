@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import type { FormEvent } from 'react'
 import './App.css'
 
 interface Ball {
@@ -60,7 +61,42 @@ interface Match {
   oversPerInnings: number
 }
 
-type Tab = 'summary' | 'scorecard' | 'commentary'
+interface AuthUser {
+  id: number
+  email: string
+  name: string
+  role: 'fan' | 'admin'
+}
+
+interface ChatMessage {
+  id: number
+  userId: number
+  userName: string
+  text: string
+  ts: string
+}
+
+interface Prediction {
+  innings: number
+  over: number
+  bucket: '0-5' | '6-10' | '11+'
+  points: number | null
+}
+
+interface PredictionStatus {
+  target: { innings: number; over: number }
+  prediction: Prediction | null
+}
+
+interface LeaderboardEntry {
+  userId: number
+  name: string
+  points: number
+  predictions: number
+}
+
+type Tab = 'summary' | 'scorecard' | 'commentary' | 'predictions' | 'chat'
+type Bucket = Prediction['bucket']
 
 function initials(name: string) {
   return name.split(/\s+/).map((part) => part[0]).join('').slice(0, 3).toUpperCase()
@@ -85,7 +121,22 @@ function App() {
   const [tab, setTab] = useState<Tab>('summary')
   const [status, setStatus] = useState<'connecting' | 'live' | 'reconnecting'>('connecting')
   const [error, setError] = useState('')
+  const [token, setToken] = useState(() => window.localStorage.getItem('krikbuzz-token') ?? '')
+  const [user, setUser] = useState<AuthUser | null>(null)
+  const [authMode, setAuthMode] = useState<'login' | 'signup'>('login')
+  const [authName, setAuthName] = useState('')
+  const [authEmail, setAuthEmail] = useState('')
+  const [authPassword, setAuthPassword] = useState('')
+  const [authError, setAuthError] = useState('')
+  const [predictionStatus, setPredictionStatus] = useState<PredictionStatus | null>(null)
+  const [selectedBucket, setSelectedBucket] = useState<Bucket | null>(null)
+  const [leaderboard, setLeaderboard] = useState<LeaderboardEntry[]>([])
+  const [chatMessages, setChatMessages] = useState<ChatMessage[]>([])
+  const [chatText, setChatText] = useState('')
+  const [engagementError, setEngagementError] = useState('')
+  const [engagementBusy, setEngagementBusy] = useState(false)
   const lastSeq = useRef(0)
+  const predictionKey = useRef('')
 
   const loadMatch = useCallback(async () => {
     const response = await fetch('/api/matches/demo')
@@ -99,6 +150,20 @@ function App() {
     if (!response.ok) throw new Error('Unable to load the scorecard')
     const data = await response.json()
     setInnings(data.innings ?? [])
+  }, [])
+
+  const loadChat = useCallback(async () => {
+    const response = await fetch('/api/matches/demo/chat?limit=50')
+    if (!response.ok) throw new Error('Unable to load match chat')
+    const data = await response.json()
+    setChatMessages(data.messages ?? [])
+  }, [])
+
+  const loadLeaderboard = useCallback(async () => {
+    const response = await fetch('/api/matches/demo/leaderboard')
+    if (!response.ok) throw new Error('Unable to load leaderboard')
+    const data = await response.json()
+    setLeaderboard(data.leaderboard ?? [])
   }, [])
 
   useEffect(() => {
@@ -129,18 +194,30 @@ function App() {
       socket = new WebSocket(`${protocol}//${window.location.host}/ws?matchId=demo&since=${lastSeq.current}`)
       socket.onopen = () => setStatus('live')
       socket.onmessage = (event) => {
-        const ball = JSON.parse(event.data) as Ball
-        if (ball.type !== 'ball' || ball.seq <= lastSeq.current) return
-        lastSeq.current = ball.seq
-        setBalls((current) => [ball, ...current].slice(0, 100))
-        window.clearTimeout(refreshTimer)
-        refreshTimer = window.setTimeout(() => {
-          void Promise.all([loadMatch(), loadScorecard()])
-            .then(() => setError(''))
-            .catch((caught: unknown) => {
-              setError(caught instanceof Error ? caught.message : 'Unable to refresh match data')
-            })
-        }, 120)
+        const message = JSON.parse(event.data) as
+          | Ball
+          | (ChatMessage & { type: 'chat' })
+          | { type: 'leaderboard'; leaderboard: LeaderboardEntry[] }
+        if (message.type === 'ball' && message.seq && message.seq > lastSeq.current) {
+          const ball = message as Ball
+          lastSeq.current = ball.seq
+          setBalls((current) => [ball, ...current].slice(0, 100))
+          window.clearTimeout(refreshTimer)
+          refreshTimer = window.setTimeout(() => {
+            void Promise.all([loadMatch(), loadScorecard()])
+              .then(() => setError(''))
+              .catch((caught: unknown) => {
+                setError(caught instanceof Error ? caught.message : 'Unable to refresh match data')
+              })
+          }, 120)
+        } else if (message.type === 'chat' && message.id && message.userName) {
+          const chat = message as ChatMessage & { type: 'chat' }
+          setChatMessages((current) => current.some((item) => item.id === chat.id)
+            ? current
+            : [...current, chat].slice(-50))
+        } else if (message.type === 'leaderboard' && message.leaderboard) {
+          setLeaderboard(message.leaderboard)
+        }
       }
       socket.onclose = () => {
         if (cancelled) return
@@ -151,7 +228,7 @@ function App() {
     }
 
     const bootstrap = () => {
-      void Promise.all([loadMatch(), loadScorecard(), loadHistory()])
+      void Promise.all([loadMatch(), loadScorecard(), loadHistory(), loadChat(), loadLeaderboard()])
         .then(() => {
           if (cancelled) return
           setError('')
@@ -172,7 +249,150 @@ function App() {
       window.clearTimeout(refreshTimer)
       socket?.close()
     }
-  }, [loadMatch, loadScorecard])
+  }, [loadChat, loadLeaderboard, loadMatch, loadScorecard])
+
+  useEffect(() => {
+    if (!token) {
+      setUser(null)
+      setPredictionStatus(null)
+      return
+    }
+    void fetch('/api/auth/me', { headers: { Authorization: `Bearer ${token}` } })
+      .then(async (response) => {
+        if (!response.ok) throw new Error('Session expired. Please sign in again.')
+        const data = await response.json()
+        setUser(data.user)
+        setAuthError('')
+      })
+      .catch((caught: unknown) => {
+        setToken('')
+        window.localStorage.removeItem('krikbuzz-token')
+        setAuthError(caught instanceof Error ? caught.message : 'Unable to verify your session')
+      })
+  }, [token])
+
+  useEffect(() => {
+    if (!token) return
+    void fetch('/api/matches/demo/predictions', { headers: { Authorization: `Bearer ${token}` } })
+      .then(async (response) => {
+        if (!response.ok) throw new Error('Unable to load your prediction')
+        const data = await response.json() as PredictionStatus
+        setPredictionStatus(data)
+        const key = `${data.target.innings}:${data.target.over}`
+        setSelectedBucket((current) => key === predictionKey.current
+          ? current
+          : data.prediction?.bucket ?? null)
+        predictionKey.current = key
+      })
+      .catch((caught: unknown) => setEngagementError(caught instanceof Error ? caught.message : 'Unable to load prediction'))
+  }, [token, innings])
+
+  const submitAuth = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    setAuthError('')
+    setEngagementBusy(true)
+    try {
+      const body = authMode === 'signup'
+        ? { email: authEmail, password: authPassword, name: authName }
+        : { email: authEmail, password: authPassword }
+      const response = await fetch(`/api/auth/${authMode === 'signup' ? 'signup' : 'login'}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      })
+      const data = await response.json()
+      if (!response.ok) throw new Error(data.error ?? 'Unable to sign in')
+      window.localStorage.setItem('krikbuzz-token', data.token)
+      setUser(data.user)
+      setToken(data.token)
+      setAuthPassword('')
+    } catch (caught) {
+      setAuthError(caught instanceof Error ? caught.message : 'Unable to sign in')
+    } finally {
+      setEngagementBusy(false)
+    }
+  }
+
+  const submitPrediction = async () => {
+    if (!token || !predictionStatus || !selectedBucket || predictionStatus.prediction) return
+    setEngagementBusy(true)
+    setEngagementError('')
+    try {
+      const response = await fetch('/api/matches/demo/predictions', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...predictionStatus.target, bucket: selectedBucket }),
+      })
+      const data = await response.json()
+      if (!response.ok) throw new Error(data.error ?? 'Unable to submit prediction')
+      setPredictionStatus((current) => current ? { ...current, prediction: data.prediction } : current)
+    } catch (caught) {
+      setEngagementError(caught instanceof Error ? caught.message : 'Unable to submit prediction')
+    } finally {
+      setEngagementBusy(false)
+    }
+  }
+
+  const submitChat = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    if (!token || !chatText.trim()) return
+    setEngagementBusy(true)
+    setEngagementError('')
+    try {
+      const response = await fetch('/api/matches/demo/chat', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: chatText }),
+      })
+      const data = await response.json()
+      if (!response.ok) throw new Error(data.error ?? 'Unable to send message')
+      setChatMessages((current) => current.some((item) => item.id === data.message.id)
+        ? current
+        : [...current, data.message].slice(-50))
+      setChatText('')
+    } catch (caught) {
+      setEngagementError(caught instanceof Error ? caught.message : 'Unable to send message')
+    } finally {
+      setEngagementBusy(false)
+    }
+  }
+
+  const signOut = () => {
+    window.localStorage.removeItem('krikbuzz-token')
+    setToken('')
+    setUser(null)
+    setPredictionStatus(null)
+  }
+
+  const authForm = (
+    <form className="auth-form" onSubmit={submitAuth}>
+      <h3>{authMode === 'signup' ? 'Create a fan account' : 'Sign in to participate'}</h3>
+      {authMode === 'signup' && (
+        <label>
+          Name
+          <input autoComplete="name" value={authName} onChange={(event) => setAuthName(event.target.value)} required maxLength={100} />
+        </label>
+      )}
+      <label>
+        Email
+        <input type="email" autoComplete="email" value={authEmail} onChange={(event) => setAuthEmail(event.target.value)} required />
+      </label>
+      <label>
+        Password
+        <input type="password" autoComplete={authMode === 'signup' ? 'new-password' : 'current-password'} value={authPassword} onChange={(event) => setAuthPassword(event.target.value)} required minLength={authMode === 'signup' ? 6 : 1} />
+      </label>
+      {authError && <p className="inline-error" role="alert">{authError}</p>}
+      <button className="primary-button" disabled={engagementBusy} type="submit">
+        {engagementBusy ? 'Please wait…' : authMode === 'signup' ? 'Create account' : 'Sign in'}
+      </button>
+      <button className="text-button" type="button" onClick={() => {
+        setAuthMode((mode) => mode === 'signup' ? 'login' : 'signup')
+        setAuthError('')
+      }}>
+        {authMode === 'signup' ? 'Already registered? Sign in' : 'New fan? Create an account'}
+      </button>
+    </form>
+  )
 
   const currentInnings = innings.at(-1) ?? null
   const previousInnings = innings.length > 1 ? innings.at(-2)! : null
@@ -192,6 +412,11 @@ function App() {
           <i aria-hidden="true" />
           {status === 'live' ? 'Live updates' : status === 'reconnecting' ? 'Reconnecting' : 'Connecting'}
         </span>
+        {user && (
+          <button className="account-button" type="button" onClick={signOut} title="Sign out">
+            {user.name} · Sign out
+          </button>
+        )}
       </header>
 
       <section className="match-card" aria-label="Live cricket match">
@@ -239,6 +464,8 @@ function App() {
             ['summary', 'Summary'],
             ['scorecard', 'Scorecard'],
             ['commentary', 'Commentary'],
+            ['predictions', 'Predictions'],
+            ['chat', 'Fan chat'],
           ] as const).map(([id, label]) => (
             <button
               key={id}
@@ -360,6 +587,95 @@ function App() {
                   ))}
                 </ol>
               )}
+            </div>
+          )}
+
+          {tab === 'predictions' && (
+            <div className="engagement-view">
+              {!user ? authForm : (
+                <>
+                  <div className="section-title">
+                    <div>
+                      <h2>Predict the next over</h2>
+                      {predictionStatus && (
+                        <p className="panel-subtitle">
+                          Innings {predictionStatus.target.innings} · Over {predictionStatus.target.over}
+                        </p>
+                      )}
+                    </div>
+                    <span>10 / 3 / 0 points</span>
+                  </div>
+                  {predictionStatus?.prediction ? (
+                    <div className="submitted-prediction">
+                      Your pick: <b>{predictionStatus.prediction.bucket} runs</b>
+                      {predictionStatus.prediction.points !== null && <span> · {predictionStatus.prediction.points} points</span>}
+                    </div>
+                  ) : (
+                    <>
+                      <div className="bucket-options" role="group" aria-label="Predicted runs">
+                        {(['0-5', '6-10', '11+'] as const).map((bucket) => (
+                          <button
+                            key={bucket}
+                            className={selectedBucket === bucket ? 'selected' : ''}
+                            type="button"
+                            aria-pressed={selectedBucket === bucket}
+                            onClick={() => setSelectedBucket(bucket)}
+                          >
+                            {bucket}
+                          </button>
+                        ))}
+                      </div>
+                      <button className="primary-button" disabled={!selectedBucket || engagementBusy || !predictionStatus} type="button" onClick={() => void submitPrediction()}>
+                        {engagementBusy ? 'Submitting…' : 'Submit prediction'}
+                      </button>
+                    </>
+                  )}
+                  {engagementError && <p className="inline-error" role="alert">{engagementError}</p>}
+                  <section className="leaderboard">
+                    <div className="section-title"><h2>Leaderboard</h2><span>Top fans</span></div>
+                    {leaderboard.length ? (
+                      <ol>
+                        {leaderboard.map((entry, index) => (
+                          <li key={entry.userId}>
+                            <span className="rank">{index + 1}</span>
+                            <b>{entry.name}{entry.userId === user.id ? ' (you)' : ''}</b>
+                            <span>{entry.predictions} scored</span>
+                            <strong>{entry.points} pts</strong>
+                          </li>
+                        ))}
+                      </ol>
+                    ) : <p className="empty-state">Leaderboard points appear after an over is completed.</p>}
+                  </section>
+                </>
+              )}
+            </div>
+          )}
+
+          {tab === 'chat' && (
+            <div className="engagement-view chat-view">
+              <div className="section-title">
+                <div><h2>Fan chat</h2><p className="panel-subtitle">Keep it friendly. Messages are moderated.</p></div>
+              </div>
+              <ol className="chat-list" aria-live="polite">
+                {chatMessages.length ? chatMessages.map((message) => (
+                  <li key={message.id}>
+                    <span className="chat-avatar">{initials(message.userName)}</span>
+                    <div><b>{message.userName}</b><p>{message.text}</p></div>
+                    <time dateTime={message.ts}>{new Date(message.ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</time>
+                  </li>
+                )) : <li className="empty-state">No messages yet. Start the conversation.</li>}
+              </ol>
+              {user ? (
+                <form className="chat-form" onSubmit={submitChat}>
+                  <label className="visually-hidden" htmlFor="chat-message">Write a chat message</label>
+                  <input id="chat-message" value={chatText} onChange={(event) => setChatText(event.target.value)} maxLength={500} placeholder="Say something about the match…" />
+                  <button className="primary-button" type="submit" disabled={!chatText.trim() || engagementBusy}>
+                    {engagementBusy ? 'Sending…' : 'Send'}
+                  </button>
+                  <small>{chatText.length}/500 · 5 messages per 10 seconds</small>
+                </form>
+              ) : authForm}
+              {engagementError && <p className="inline-error" role="alert">{engagementError}</p>}
             </div>
           )}
         </div>

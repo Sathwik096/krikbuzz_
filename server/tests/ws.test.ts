@@ -95,6 +95,15 @@ describe('WsHub', () => {
 
     expect(messages.map((message) => message.seq)).toEqual([2, 3, 4]);
     expect(messages.every((message) => message.type === 'ball')).toBe(true);
+
+    const chatReceived = new Promise<{ type: string; text: string }>((resolve) => {
+      client.on('message', (raw) => {
+        const message = JSON.parse(raw.toString());
+        if (message.type === 'chat') resolve(message);
+      });
+    });
+    hub.publishEvent('demo', { type: 'chat', text: 'Nice shot' });
+    await expect(chatReceived).resolves.toMatchObject({ type: 'chat', text: 'Nice shot' });
     client.close();
   });
 });

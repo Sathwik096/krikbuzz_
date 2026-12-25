@@ -16,6 +16,7 @@ interface HubSocket extends WebSocket {
   matchId: string;
   lastSent: number;
   liveBuffer: Ball[];
+  liveEvents: string[];
 }
 
 export interface WsHubOptions {
@@ -66,6 +67,7 @@ export class WsHub {
     socket.isAlive = true;
     socket.replaying = true;
     socket.liveBuffer = [];
+    socket.liveEvents = [];
     socket.lastSent = 0;
 
     socket.on('pong', () => {
@@ -118,6 +120,8 @@ export class WsHub {
         if (ball.seq > socket.lastSent) this.send(socket, JSON.stringify(toWireWithType(ball)), ball.seq);
       }
       socket.liveBuffer = [];
+      for (const event of socket.liveEvents) this.sendEvent(socket, event);
+      socket.liveEvents = [];
     } catch (err) {
       console.error('[ws] replay failed', err);
       socket.close(1011, 'Replay failed');
@@ -146,6 +150,20 @@ export class WsHub {
     }
   }
 
+  publishEvent(matchId: string, event: object): void {
+    const room = this.rooms.get(matchId);
+    if (!room) return;
+    const payload = JSON.stringify(event);
+    for (const socket of room) {
+      if (socket.readyState !== WebSocket.OPEN) continue;
+      if (socket.replaying) {
+        socket.liveEvents.push(payload);
+        continue;
+      }
+      this.sendEvent(socket, payload);
+    }
+  }
+
   private send(socket: HubSocket, payload: string, seq: number): void {
     if (socket.readyState !== WebSocket.OPEN) return;
     if (socket.bufferedAmount > SEND_BUFFER_LIMIT) {
@@ -154,6 +172,15 @@ export class WsHub {
     }
     socket.send(payload);
     socket.lastSent = Math.max(socket.lastSent, seq);
+  }
+
+  private sendEvent(socket: HubSocket, payload: string): void {
+    if (socket.readyState !== WebSocket.OPEN) return;
+    if (socket.bufferedAmount > SEND_BUFFER_LIMIT) {
+      socket.close(1013, 'Send buffer limit exceeded');
+      return;
+    }
+    socket.send(payload);
   }
 
   private remove(socket: HubSocket): void {
