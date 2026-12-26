@@ -7,6 +7,11 @@ import { ensureSeed } from './seed';
 import { Simulator } from './simulator';
 import { WsHub } from './wsHub';
 import { scoreCompletedOver } from './predictions';
+import { generateBallCommentary } from './ai';
+import { updateBallCommentary } from './ballsRepo';
+import { clearChatHistory } from './chat';
+import { connectRedisFanout } from './redisFanout';
+import { createInningsSummary } from './inningsSummaries';
 
 async function main() {
   const pool = createPool(config.databaseUrl, { ssl: config.dbSsl });
@@ -21,7 +26,11 @@ async function main() {
 
   const simulators = new Map([[sim.matchId, sim]]);
   const server = http.createServer();
-  const hub = new WsHub({ server, pool });
+  const transport = config.redisUrl ? await connectRedisFanout(config.redisUrl) : undefined;
+  const hub = new WsHub({ server, pool, transport });
+  await hub.start();
+  const clearedMessages = await clearChatHistory(pool);
+  console.log(`[chat] Cleared ${clearedMessages} message(s) from the previous server run.`);
   const app = createApp({
     pool,
     jwtSecret: config.jwtSecret,
@@ -31,6 +40,12 @@ async function main() {
   server.on('request', app);
   sim.on('ball', (ball) => {
     hub.publish(ball);
+    void generateBallCommentary(ball)
+      .then(async (commentary) => {
+        await updateBallCommentary(pool, ball.matchId, ball.seq, commentary);
+        hub.publishEvent(ball.matchId, { type: 'commentary', seq: ball.seq, commentary });
+      })
+      .catch((err) => console.error(`[ai] Failed to save commentary for ball ${ball.seq}:`, err));
     if (ball.ballInOver === 6 || ball.wicket) {
       void scoreCompletedOver(pool, ball.matchId, ball.innings, ball.over, config.sim.oversPerInnings)
         .then((result) => {
@@ -39,6 +54,18 @@ async function main() {
         .catch((err) => console.error('[predictions] Failed to score completed over:', err));
     }
   });
+  sim.on('inningsEnd', ({ matchId, innings }) => {
+    void createInningsSummary(pool, matchId, innings)
+        .then((summary) => hub.publishEvent(matchId, { type: 'inningsSummary', summary }))
+        .catch((err) => console.error(`[ai] Failed to create summary for innings ${innings}:`, err));
+  });
+
+  if (!process.env.GEMINI_API_KEY) {
+    console.warn('[ai] GEMINI_API_KEY is not configured; using factual commentary and local Ask Match matching.');
+  }
+  if (!transport) {
+    console.warn('[ws] REDIS_URL is not configured; WebSocket fan-out is limited to this server instance.');
+  }
 
   const lanAddresses = [...new Set(
     Object.values(networkInterfaces())
@@ -52,6 +79,7 @@ async function main() {
   server.listen(config.port, '0.0.0.0', () => {
     console.log('Krikbuzz Live API listening:');
     console.log(`  Local:   http://localhost:${config.port}`);
+    if (transport) console.log('  WebSocket fan-out: Redis enabled');
     if (lanAddresses.length > 0) {
       for (const address of lanAddresses) {
         console.log(`  Network: http://${address}:${config.port}`);
@@ -68,10 +96,11 @@ async function main() {
   const shutdown = (signal: string) => {
     console.log(`${signal} received, shutting down`);
     sim.stop();
-    hub.close();
-    server.close(() => {
-      void pool.end().finally(() => process.exit(0));
-    });
+    void hub.close()
+      .catch((err) => console.error('[ws] Failed to close WebSocket hub:', err))
+      .finally(() => server.close(() => {
+        void pool.end().finally(() => process.exit(0));
+      }));
     setTimeout(() => process.exit(1), 10000).unref();
   };
   process.on('SIGTERM', () => shutdown('SIGTERM'));

@@ -18,6 +18,7 @@ interface Ball {
   isLegal: boolean
   wicket: { kind: string; playerOut: string } | null
   commentary: string | null
+  commentaryPending?: boolean
   ts: string
 }
 
@@ -50,6 +51,17 @@ interface Innings {
   extras: { total: number }
   batters: Batter[]
   bowlers: Bowler[]
+}
+
+interface InningsSummary {
+  matchId: string
+  innings: number
+  teamName: string
+  runs: number
+  wickets: number
+  overs: string
+  highlights: string[]
+  createdAt: string
 }
 
 interface Match {
@@ -95,7 +107,7 @@ interface LeaderboardEntry {
   predictions: number
 }
 
-type Tab = 'summary' | 'scorecard' | 'commentary' | 'predictions' | 'chat'
+type Tab = 'summary' | 'scorecard' | 'commentary' | 'predictions' | 'chat' | 'ask'
 type Bucket = Prediction['bucket']
 
 function initials(name: string) {
@@ -131,8 +143,13 @@ function App() {
   const [predictionStatus, setPredictionStatus] = useState<PredictionStatus | null>(null)
   const [selectedBucket, setSelectedBucket] = useState<Bucket | null>(null)
   const [leaderboard, setLeaderboard] = useState<LeaderboardEntry[]>([])
+  const [inningsSummaries, setInningsSummaries] = useState<InningsSummary[]>([])
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([])
   const [chatText, setChatText] = useState('')
+  const [askQuestion, setAskQuestion] = useState('')
+  const [askAnswer, setAskAnswer] = useState('')
+  const [askError, setAskError] = useState('')
+  const [askBusy, setAskBusy] = useState(false)
   const [engagementError, setEngagementError] = useState('')
   const [engagementBusy, setEngagementBusy] = useState(false)
   const lastSeq = useRef(0)
@@ -164,6 +181,13 @@ function App() {
     if (!response.ok) throw new Error('Unable to load leaderboard')
     const data = await response.json()
     setLeaderboard(data.leaderboard ?? [])
+  }, [])
+
+  const loadInningsSummaries = useCallback(async () => {
+    const response = await fetch('/api/matches/demo/summaries?limit=5')
+    if (!response.ok) throw new Error('Unable to load innings highlights')
+    const data = await response.json()
+    setInningsSummaries(data.summaries ?? [])
   }, [])
 
   useEffect(() => {
@@ -198,10 +222,12 @@ function App() {
           | Ball
           | (ChatMessage & { type: 'chat' })
           | { type: 'leaderboard'; leaderboard: LeaderboardEntry[] }
+          | { type: 'commentary'; seq: number; commentary: string }
+          | { type: 'inningsSummary'; summary: InningsSummary }
         if (message.type === 'ball' && message.seq && message.seq > lastSeq.current) {
           const ball = message as Ball
           lastSeq.current = ball.seq
-          setBalls((current) => [ball, ...current].slice(0, 100))
+          setBalls((current) => [{ ...ball, commentaryPending: true }, ...current].slice(0, 100))
           window.clearTimeout(refreshTimer)
           refreshTimer = window.setTimeout(() => {
             void Promise.all([loadMatch(), loadScorecard()])
@@ -217,6 +243,14 @@ function App() {
             : [...current, chat].slice(-50))
         } else if (message.type === 'leaderboard' && message.leaderboard) {
           setLeaderboard(message.leaderboard)
+        } else if (message.type === 'commentary' && message.seq && message.commentary) {
+          setBalls((current) => current.map((ball) =>
+            ball.seq === message.seq ? { ...ball, commentary: message.commentary, commentaryPending: false } : ball))
+        } else if (message.type === 'inningsSummary' && message.summary) {
+          setInningsSummaries((current) => [
+            message.summary,
+            ...current.filter((summary) => summary.innings !== message.summary.innings),
+          ].slice(0, 5))
         }
       }
       socket.onclose = () => {
@@ -228,7 +262,7 @@ function App() {
     }
 
     const bootstrap = () => {
-      void Promise.all([loadMatch(), loadScorecard(), loadHistory(), loadChat(), loadLeaderboard()])
+      void Promise.all([loadMatch(), loadScorecard(), loadHistory(), loadChat(), loadLeaderboard(), loadInningsSummaries()])
         .then(() => {
           if (cancelled) return
           setError('')
@@ -249,7 +283,7 @@ function App() {
       window.clearTimeout(refreshTimer)
       socket?.close()
     }
-  }, [loadChat, loadLeaderboard, loadMatch, loadScorecard])
+  }, [loadChat, loadInningsSummaries, loadLeaderboard, loadMatch, loadScorecard])
 
   useEffect(() => {
     if (!token) {
@@ -354,6 +388,28 @@ function App() {
       setEngagementError(caught instanceof Error ? caught.message : 'Unable to send message')
     } finally {
       setEngagementBusy(false)
+    }
+  }
+
+  const submitAsk = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    if (!askQuestion.trim() || askBusy) return
+    setAskBusy(true)
+    setAskError('')
+    setAskAnswer('')
+    try {
+      const response = await fetch('/api/matches/demo/ask', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ question: askQuestion }),
+      })
+      const data = await response.json()
+      if (!response.ok) throw new Error(data.error ?? 'Unable to answer that question')
+      setAskAnswer(data.answer)
+    } catch (caught) {
+      setAskError(caught instanceof Error ? caught.message : 'Unable to ask about the match')
+    } finally {
+      setAskBusy(false)
     }
   }
 
@@ -466,6 +522,7 @@ function App() {
             ['commentary', 'Commentary'],
             ['predictions', 'Predictions'],
             ['chat', 'Fan chat'],
+            ['ask', 'Ask match'],
           ] as const).map(([id, label]) => (
             <button
               key={id}
@@ -524,6 +581,23 @@ function App() {
                   </div>
                 ) : <p className="empty-state">No deliveries yet.</p>}
               </div>
+
+              <section className="innings-highlights" aria-label="AI innings highlights" aria-live="polite">
+                <div className="section-title">
+                  <h2>Innings highlights</h2>
+                  {inningsSummaries[0] && <span>Innings {inningsSummaries[0].innings}</span>}
+                </div>
+                {inningsSummaries[0] ? (
+                  <>
+                    <p className="highlights-score">
+                      {inningsSummaries[0].teamName} · {inningsSummaries[0].runs}/{inningsSummaries[0].wickets} ({inningsSummaries[0].overs} ov)
+                    </p>
+                    <ol>
+                      {inningsSummaries[0].highlights.map((highlight, index) => <li key={`${inningsSummaries[0].innings}-${index}`}>{highlight}</li>)}
+                    </ol>
+                  </>
+                ) : <p className="empty-state">Three highlights will appear when an innings ends.</p>}
+              </section>
             </div>
           )}
 
@@ -581,6 +655,7 @@ function App() {
                         <b>{ball.over}.{ball.ball} · {formatDelivery(ball)}</b>
                         <p>{ball.batter} facing {ball.bowler}</p>
                         {ball.commentary && <p>{ball.commentary}</p>}
+                        {!ball.commentary && ball.commentaryPending && <p>Generating commentary…</p>}
                       </div>
                       <small>#{ball.seq}</small>
                     </li>
@@ -676,6 +751,34 @@ function App() {
                 </form>
               ) : authForm}
               {engagementError && <p className="inline-error" role="alert">{engagementError}</p>}
+            </div>
+          )}
+
+          {tab === 'ask' && (
+            <div className="engagement-view ask-view">
+              <div className="section-title">
+                <div>
+                  <h2>Ask the match</h2>
+                  <p className="panel-subtitle">Answers use the stored scorecard. Unsupported questions are declined.</p>
+                </div>
+              </div>
+              <form className="ask-form" onSubmit={submitAsk}>
+                <label htmlFor="match-question">Your question</label>
+                <textarea
+                  id="match-question"
+                  value={askQuestion}
+                  onChange={(event) => setAskQuestion(event.target.value)}
+                  maxLength={300}
+                  placeholder="Who is the top scorer?"
+                  rows={3}
+                />
+                <button className="primary-button" type="submit" disabled={!askQuestion.trim() || askBusy}>
+                  {askBusy ? 'Checking scorecard…' : 'Ask'}
+                </button>
+                <small>{askQuestion.length}/300 · Try asking for the score, run rate, wickets, or top scorer.</small>
+              </form>
+              {askAnswer && <p className="ask-answer" role="status">{askAnswer}</p>}
+              {askError && <p className="inline-error" role="alert">{askError}</p>}
             </div>
           )}
         </div>

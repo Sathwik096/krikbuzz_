@@ -10,6 +10,10 @@ import type { Pool } from '../src/db';
 import { ensureSeed } from '../src/seed';
 import { Simulator } from '../src/simulator';
 import { scoreCompletedOver } from '../src/predictions';
+import { classifyQuestionLocally } from '../src/ai';
+import { updateBallCommentary } from '../src/ballsRepo';
+import { clearChatHistory } from '../src/chat';
+import { createInningsSummary } from '../src/inningsSummaries';
 import { seededRng } from './helpers';
 
 /**
@@ -31,7 +35,7 @@ describe.skipIf(!url)('API contract', () => {
   beforeAll(async () => {
     const admin = await mysql.createConnection({ uri: url!, multipleStatements: true });
     await admin.query('SET FOREIGN_KEY_CHECKS = 0');
-    for (const t of ['chat_messages', 'predictions', 'balls', 'users', 'matches']) {
+    for (const t of ['chat_messages', 'innings_summaries', 'predictions', 'balls', 'users', 'matches']) {
       await admin.query(`DROP TABLE IF EXISTS ${t}`);
     }
     await admin.query('SET FOREIGN_KEY_CHECKS = 1');
@@ -50,6 +54,7 @@ describe.skipIf(!url)('API contract', () => {
       jwtSecret: secret,
       simulators: new Map([['demo', sim]]),
       moderateChat: async () => null,
+      classifyQuestion: async (question, players) => classifyQuestionLocally(question, players),
       broadcast: (_matchId, event) => broadcastEvents.push(event),
     });
   });
@@ -149,6 +154,10 @@ describe.skipIf(!url)('API contract', () => {
 
       const none = await request(app).get(`/api/matches/demo/balls?since=${seqs[seqs.length - 1]}`);
       expect(none.body.balls).toEqual([]);
+
+      await updateBallCommentary(pool, 'demo', seqs[0], 'A factual commentary line.');
+      const withCommentary = await request(app).get('/api/matches/demo/balls?since=0&limit=1');
+      expect(withCommentary.body.balls[0].commentary).toBe('A factual commentary line.');
     });
 
     it('scorecard matches the stored balls (legal balls only)', async () => {
@@ -169,6 +178,41 @@ describe.skipIf(!url)('API contract', () => {
       const res = await request(app).get('/api/matches/demo/balls?since=0');
       const innings = new Set(res.body.balls.map((b: { innings: number }) => b.innings));
       expect(innings.size).toBeGreaterThan(1); // 2-over innings, 20+ balls bowled
+    });
+
+    it('answers supported questions from the current stored scorecard and refuses unrelated questions', async () => {
+      const card = await request(app).get('/api/matches/demo/scorecard');
+      const current = card.body.innings.at(-1);
+      const topRuns = Math.max(...current.batters.map((batter: { runs: number }) => batter.runs));
+      const topScorer = current.batters.find((batter: { runs: number }) => batter.runs === topRuns);
+
+      const top = await request(app).post('/api/matches/demo/ask').send({ question: 'Who is the top scorer?' });
+      expect(top.status).toBe(200);
+      expect(top.body.answer).toContain(topScorer.name);
+      expect(top.body.answer).toContain(`${topRuns} runs`);
+
+      const unsupported = await request(app).post('/api/matches/demo/ask').send({ question: 'What is the weather?' });
+      expect(unsupported.status).toBe(200);
+      expect(unsupported.body.answer).toContain('I can only answer questions supported by the match scorecard');
+
+      expect((await request(app).post('/api/matches/demo/ask').send({ question: '' })).status).toBe(400);
+      expect((await request(app).post('/api/matches/nope/ask').send({ question: 'What is the score?' })).status).toBe(404);
+    });
+
+    it('stores and returns innings summaries', async () => {
+      const card = await request(app).get('/api/matches/demo/scorecard');
+      const innings = card.body.innings.at(-1);
+      const summary = await createInningsSummary(pool, 'demo', innings.innings, async ({ teamName, scorecard }) => {
+        expect(teamName).toBe(innings.innings % 2 === 1 ? 'Mumbai Mavericks' : 'Delhi Dynamos');
+        expect(scorecard.runs).toBe(innings.runs);
+        return ['Highlight one.', 'Highlight two.', 'Highlight three.'];
+      });
+
+      const response = await request(app).get('/api/matches/demo/summaries?limit=1');
+      expect(response.status).toBe(200);
+      expect(response.body.summaries[0]).toMatchObject({ ...summary, createdAt: expect.any(String) });
+      expect((await request(app).get('/api/matches/nope/summaries')).status).toBe(404);
+      expect((await request(app).get('/api/matches/demo/summaries?limit=21')).status).toBe(400);
     });
   });
 
@@ -282,6 +326,10 @@ describe.skipIf(!url)('API contract', () => {
         const history = await request(app).get('/api/matches/demo/chat?limit=10');
         expect(history.status).toBe(200);
         expect(history.body.messages.some((message: { userName: string }) => message.userName === 'Chat Fan')).toBe(true);
+
+        expect(await clearChatHistory(pool)).toBeGreaterThan(0);
+        const clearedHistory = await request(app).get('/api/matches/demo/chat?limit=10');
+        expect(clearedHistory.body.messages).toEqual([]);
       });
     });
     it('403 for a fan', async () => {

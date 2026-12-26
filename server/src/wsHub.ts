@@ -1,5 +1,6 @@
 import type { Server as HttpServer } from 'node:http';
 import type { Duplex } from 'node:stream';
+import { randomUUID } from 'node:crypto';
 import { WebSocket, WebSocketServer } from 'ws';
 import type { IncomingMessage } from 'node:http';
 import type { Pool } from './db';
@@ -22,6 +23,13 @@ interface HubSocket extends WebSocket {
 export interface WsHubOptions {
   server: HttpServer;
   pool: Pool;
+  transport?: HubFanoutTransport;
+}
+
+export interface HubFanoutTransport {
+  subscribe(onMessage: (message: string) => void): Promise<void>;
+  publish(message: string): Promise<void>;
+  close(): Promise<void>;
 }
 
 export class WsHub {
@@ -29,6 +37,7 @@ export class WsHub {
   private readonly rooms = new Map<string, Set<HubSocket>>();
   private readonly ring = new Map<string, Ball[]>();
   private readonly pingTimer: NodeJS.Timeout;
+  private readonly instanceId = randomUUID();
 
   constructor(private readonly opts: WsHubOptions) {
     this.wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
@@ -61,6 +70,10 @@ export class WsHub {
       }
     }, PING_INTERVAL_MS);
     this.pingTimer.unref();
+  }
+
+  async start(): Promise<void> {
+    await this.opts.transport?.subscribe((message) => this.receiveRemote(message));
   }
 
   private async connect(socket: HubSocket, request: IncomingMessage): Promise<void> {
@@ -129,6 +142,11 @@ export class WsHub {
   }
 
   publish(ball: Ball): void {
+    this.fanoutBall(ball);
+    this.publishRemote({ origin: this.instanceId, kind: 'ball', ball });
+  }
+
+  private fanoutBall(ball: Ball): void {
     let balls = this.ring.get(ball.matchId);
     if (!balls) {
       balls = [];
@@ -151,6 +169,11 @@ export class WsHub {
   }
 
   publishEvent(matchId: string, event: object): void {
+    this.fanoutEvent(matchId, event);
+    this.publishRemote({ origin: this.instanceId, kind: 'event', matchId, event });
+  }
+
+  private fanoutEvent(matchId: string, event: object): void {
     const room = this.rooms.get(matchId);
     if (!room) return;
     const payload = JSON.stringify(event);
@@ -162,6 +185,42 @@ export class WsHub {
       }
       this.sendEvent(socket, payload);
     }
+  }
+
+  private publishRemote(message: { origin: string; kind: 'ball'; ball: Ball } | {
+    origin: string;
+    kind: 'event';
+    matchId: string;
+    event: object;
+  }): void {
+    if (!this.opts.transport) return;
+    void this.opts.transport.publish(JSON.stringify(message))
+      .catch((err) => console.error('[ws] Redis fan-out publish failed:', err));
+  }
+
+  private receiveRemote(payload: string): void {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(payload);
+    } catch (err) {
+      console.error('[ws] Ignoring malformed Redis fan-out message:', err);
+      return;
+    }
+    if (!isRecord(parsed) || typeof parsed.origin !== 'string') {
+      console.error('[ws] Ignoring invalid Redis fan-out envelope');
+      return;
+    }
+    if (parsed.origin === this.instanceId) return;
+
+    if (parsed.kind === 'ball' && isBall(parsed.ball)) {
+      this.fanoutBall(parsed.ball);
+      return;
+    }
+    if (parsed.kind === 'event' && typeof parsed.matchId === 'string' && isRecord(parsed.event)) {
+      this.fanoutEvent(parsed.matchId, parsed.event);
+      return;
+    }
+    console.error('[ws] Ignoring invalid Redis fan-out payload');
   }
 
   private send(socket: HubSocket, payload: string, seq: number): void {
@@ -191,10 +250,33 @@ export class WsHub {
     if (room.size === 0) this.rooms.delete(socket.matchId);
   }
 
-  close(): void {
+  async close(): Promise<void> {
     clearInterval(this.pingTimer);
     this.wss.close();
+    await this.opts.transport?.close();
   }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isBall(value: unknown): value is Ball {
+  return isRecord(value)
+    && typeof value.matchId === 'string'
+    && typeof value.seq === 'number'
+    && typeof value.innings === 'number'
+    && typeof value.over === 'number'
+    && typeof value.ballInOver === 'number'
+    && typeof value.batter === 'string'
+    && typeof value.nonStriker === 'string'
+    && typeof value.bowler === 'string'
+    && typeof value.runsBat === 'number'
+    && typeof value.extras === 'number'
+    && typeof value.isLegal === 'boolean'
+    && (value.wicket === null || isRecord(value.wicket))
+    && (typeof value.commentary === 'string' || value.commentary === null)
+    && typeof value.createdAt === 'string';
 }
 
 function toWireWithType(ball: Ball) {

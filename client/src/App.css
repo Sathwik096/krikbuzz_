@@ -257,6 +257,9 @@
 .latest-delivery p { margin: 4px 0 0; color: #70757a; font-size: 11px; }
 .latest-delivery > small { color: #9aa0a6; font-size: 10px; }
 .empty-state { color: #70757a; font-size: 12px; line-height: 1.6; }
+.innings-highlights { grid-column: 1 / -1; padding: 14px; border-radius: 10px; background: #f8f9fa; }
+.innings-highlights ol { display: grid; gap: 9px; margin: 0; padding-left: 20px; color: #3c4043; font-size: 12px; line-height: 1.5; }
+.highlights-score { margin: 0 0 12px; color: #188038; font-size: 12px; font-weight: 600; }
 
 .scorecard-heading { padding-bottom: 12px; border-bottom: 1px solid #e8eaed; }
 .scorecard-heading h2 { font-size: 15px; }
@@ -328,6 +331,12 @@ td:first-child small { color: #70757a; font-size: 10px; }
 .chat-list time { color: #9aa0a6; font-size: 9px; }
 .chat-form { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
 .chat-form small { grid-column: 1 / -1; color: #80868b; font-size: 10px; text-align: right; }
+.ask-form { display: grid; gap: 8px; }
+.ask-form label { color: #5f6368; font-size: 11px; font-weight: 600; }
+.ask-form textarea { width: 100%; resize: vertical; padding: 10px 11px; border: 1px solid #dadce0; border-radius: 8px; color: #202124; background: white; font: inherit; font-size: 13px; }
+.ask-form textarea:focus { border-color: #188038; outline: 2px solid #e6f4ea; }
+.ask-form small { color: #80868b; font-size: 10px; line-height: 1.5; }
+.ask-answer { margin: 14px 0 0; padding: 12px; border-radius: 8px; color: #185abc; background: #e8f0fe; font-size: 12px; line-height: 1.6; }
 .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; clip-path: inset(50%); }
 .error { margin: 12px 24px 0; padding: 10px 12px; border-radius: 8px; color: #b3261e; background: #fce8e6; font-size: 12px; }
 footer { padding: 16px 4px; color: #80868b; font-size: 11px; text-align: center; }

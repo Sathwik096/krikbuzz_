@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { Pool } from '../src/db';
 import type { Ball } from '../src/types';
 import { WsHub } from '../src/wsHub';
+import type { HubFanoutTransport } from '../src/wsHub';
 
 function fakeRow(seq: number): Record<string, unknown> {
   return {
@@ -64,12 +65,31 @@ function ball(seq: number): Ball {
 const servers: http.Server[] = [];
 const hubs: WsHub[] = [];
 
-afterEach(() => {
-  for (const hub of hubs) hub.close();
+afterEach(async () => {
+  await Promise.all(hubs.map((hub) => hub.close()));
   hubs.length = 0;
   for (const server of servers) server.close();
   servers.length = 0;
 });
+
+function inMemoryFanoutPair(): () => HubFanoutTransport {
+  const listeners = new Set<(message: string) => void>();
+  return () => {
+    let listener: ((message: string) => void) | undefined;
+    return {
+      subscribe: async (onMessage) => {
+        listener = onMessage;
+        listeners.add(onMessage);
+      },
+      publish: async (message) => {
+        for (const onMessage of listeners) onMessage(message);
+      },
+      close: async () => {
+        if (listener) listeners.delete(listener);
+      },
+    };
+  };
+}
 
 describe('WsHub', () => {
   it('replays missed balls and then sends live balls', async () => {
@@ -104,6 +124,60 @@ describe('WsHub', () => {
     });
     hub.publishEvent('demo', { type: 'chat', text: 'Nice shot' });
     await expect(chatReceived).resolves.toMatchObject({ type: 'chat', text: 'Nice shot' });
+
+    const commentaryReceived = new Promise<{ type: string; commentary: string }>((resolve) => {
+      client.on('message', (raw) => {
+        const message = JSON.parse(raw.toString());
+        if (message.type === 'commentary') resolve(message);
+      });
+    });
+    hub.publishEvent('demo', { type: 'commentary', seq: 4, commentary: 'A factual line.' });
+    await expect(commentaryReceived).resolves.toMatchObject({ type: 'commentary', commentary: 'A factual line.' });
+    client.close();
+  });
+
+  it('fans balls out to WebSocket clients connected to another instance', async () => {
+    const makeTransport = inMemoryFanoutPair();
+    const firstServer = http.createServer();
+    const secondServer = http.createServer();
+    servers.push(firstServer, secondServer);
+    const firstHub = new WsHub({ server: firstServer, pool: fakePool([], 0), transport: makeTransport() });
+    const secondHub = new WsHub({ server: secondServer, pool: fakePool([], 0), transport: makeTransport() });
+    hubs.push(firstHub, secondHub);
+    await Promise.all([firstHub.start(), secondHub.start()]);
+    await Promise.all([
+      new Promise<void>((resolve) => firstServer.listen(0, '127.0.0.1', resolve)),
+      new Promise<void>((resolve) => secondServer.listen(0, '127.0.0.1', resolve)),
+    ]);
+    const address = secondServer.address();
+    if (!address || typeof address === 'string') throw new Error('Second server did not start');
+
+    const client = new WebSocket(`ws://127.0.0.1:${address.port}/ws?matchId=demo&since=0`);
+    const messages: Array<{ type: string; seq: number }> = [];
+    let timeout: NodeJS.Timeout;
+    const ballReceived = new Promise<void>((resolve, reject) => {
+      client.on('message', (raw) => {
+        const message = JSON.parse(raw.toString());
+        messages.push(message);
+        if (message.type === 'ball') {
+          clearTimeout(timeout);
+          resolve();
+        }
+      });
+      client.once('error', reject);
+      timeout = setTimeout(() => reject(new Error('Timed out waiting for a cross-instance ball')), 1000);
+    });
+    await new Promise<void>((resolve, reject) => {
+      client.once('open', resolve);
+      client.once('error', reject);
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    firstHub.publish(ball(1));
+    await ballReceived;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    expect(messages).toMatchObject([{ type: 'ball', seq: 1 }]);
     client.close();
   });
 });

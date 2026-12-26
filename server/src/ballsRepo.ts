@@ -107,3 +107,13 @@ export async function getLastBall(pool: Pool, matchId: string): Promise<Ball | n
   );
   return rows.length ? rowToBall(rows[0]) : null;
 }
+
+export async function updateBallCommentary(pool: Pool, matchId: string, seq: number, commentary: string): Promise<void> {
+  const [result] = await pool.query(
+    'UPDATE balls SET commentary = ? WHERE match_id = ? AND seq = ?',
+    [commentary, matchId, seq],
+  );
+  if (!('affectedRows' in result) || result.affectedRows !== 1) {
+    throw new Error(`Could not save commentary for match "${matchId}" ball ${seq}`);
+  }
+}

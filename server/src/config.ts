@@ -14,6 +14,7 @@ export const config = {
   port: Number(env.PORT ?? 3000),
   databaseUrl: env.DATABASE_URL ?? 'mysql://root:root@127.0.0.1:3306/krikbuzz',
   dbSsl: env.DB_SSL === 'true',
+  redisUrl: env.REDIS_URL || undefined,
   jwtSecret: jwtSecret(),
   admin: {
     email: env.ADMIN_EMAIL,

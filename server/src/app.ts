@@ -12,6 +12,9 @@ import { chatRouter } from './chat';
 import type { ChatModerator } from './chat';
 import { predictionRouter } from './predictionRoutes';
 import type { Simulator } from './simulator';
+import { askRouter } from './askRoutes';
+import type { QuestionClassifier } from './ai';
+import { inningsSummaryRouter } from './inningsSummaries';
 
 export interface AppDeps {
   pool: Pool;
@@ -19,10 +22,11 @@ export interface AppDeps {
   simulators: Map<string, Simulator>;
   broadcast?: (matchId: string, event: object) => void;
   moderateChat?: ChatModerator;
+  classifyQuestion?: QuestionClassifier;
 }
 
 /** Builds the Express app. No globals, so tests can inject their own pool and simulators. */
-export function createApp({ pool, jwtSecret, simulators, broadcast, moderateChat }: AppDeps): Express {
+export function createApp({ pool, jwtSecret, simulators, broadcast, moderateChat, classifyQuestion }: AppDeps): Express {
   const app = express();
   app.disable('x-powered-by');
   app.use(helmet({ contentSecurityPolicy: false }));
@@ -37,6 +41,8 @@ export function createApp({ pool, jwtSecret, simulators, broadcast, moderateChat
   app.use('/api/matches', matchesRouter(pool, jwtSecret, simulators));
   app.use('/api/matches', predictionRouter(pool, jwtSecret, broadcast));
   app.use('/api/matches', chatRouter(pool, jwtSecret, broadcast, moderateChat));
+  app.use('/api/matches', askRouter(pool, classifyQuestion));
+  app.use('/api/matches', inningsSummaryRouter(pool));
 
   app.use('/api', notFound);
   const clientDist = path.resolve(__dirname, '..', '..', 'client', 'dist');

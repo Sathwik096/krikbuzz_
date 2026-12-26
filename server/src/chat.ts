@@ -21,6 +21,11 @@ export interface ChatMessage {
   ts: string;
 }
 
+export async function clearChatHistory(pool: Pool): Promise<number> {
+  const [result] = await pool.query<ResultSetHeader>('DELETE FROM chat_messages');
+  return result.affectedRows;
+}
+
 function normalize(text: string): string {
   return text
     .normalize('NFKD')
@@ -45,15 +50,15 @@ function consumeRateLimit(userId: number, now = Date.now()): number {
   return 0;
 }
 
-async function classifyWithGroq(text: string): Promise<boolean | null> {
-  const apiKey = process.env.GROQ_API_KEY;
+async function classifyWithGemini(text: string): Promise<boolean | null> {
+  const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) return null;
 
-  const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+  const response = await fetch('https://generativelanguage.googleapis.com/v1beta/openai/chat/completions', {
     method: 'POST',
     headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      model: process.env.GROQ_MODEL ?? 'llama-3.1-8b-instant',
+      model: process.env.GEMINI_MODEL ?? 'gemini-helium',
       temperature: 0,
       response_format: { type: 'json_object' },
       messages: [
@@ -66,14 +71,14 @@ async function classifyWithGroq(text: string): Promise<boolean | null> {
     }),
     signal: AbortSignal.timeout(1500),
   });
-  if (!response.ok) throw new Error(`Groq moderation returned HTTP ${response.status}`);
+  if (!response.ok) throw new Error(`Gemini moderation returned HTTP ${response.status}`);
   const data = await response.json() as {
     choices?: Array<{ message?: { content?: string } }>;
   };
   const resultText = data.choices?.[0]?.message?.content;
-  if (!resultText) throw new Error('Groq moderation returned no classification');
+  if (!resultText) throw new Error('Gemini moderation returned no classification');
   const result = JSON.parse(resultText) as { abusive?: unknown };
-  if (typeof result.abusive !== 'boolean') throw new Error('Groq moderation returned an invalid classification');
+  if (typeof result.abusive !== 'boolean') throw new Error('Gemini moderation returned an invalid classification');
   return result.abusive;
 }
 
@@ -84,7 +89,7 @@ export function chatRouter(
   pool: Pool,
   secret: string,
   broadcast?: ChatBroadcaster,
-  moderate: ChatModerator = classifyWithGroq,
+  moderate: ChatModerator = classifyWithGemini,
 ): Router {
   const router = Router();
 

@@ -1,14 +1,14 @@
 # Krikbuzz Live
 
 Real-time cricket match centre: live scoreboard, ball-by-ball feed, predictions, fan chat and AI.
-Status: **Days 1-3 implemented** (auth, data model, simulator, REST/WebSocket live feed, predictions, leaderboard and fan chat). Configure `GROQ_API_KEY` to enable the optional AI chat classifier.
+Status: **Days 1-5 implemented** (auth, live feed/replay, predictions, leaderboard, fan chat, AI features and Redis WebSocket fan-out).
 
 ## Stack
 Node 20+, Express, TypeScript, MySQL 8 (`mysql2`), Vitest + Supertest, WebSocket (`ws`), React + Vite.
 
 ## Run locally
 ```bash
-docker compose up -d                 # MySQL 8 on :3307 (db "krikbuzz", root/root)
+docker compose up -d                 # MySQL 8 on :3307; Redis on :6380
 cd server
 cp .env.example .env                 # set JWT_SECRET, ADMIN_EMAIL, ADMIN_PASSWORD
 npm install
@@ -43,10 +43,19 @@ For the client, run `npm install` in `client`, then `npm run dev` there (Vite pr
 | GET | `/api/matches/:id/predictions` | Bearer token. Returns this fan's prediction target and current prediction |
 | POST | `/api/matches/:id/predictions` | Bearer token. `{innings,over,bucket}`; target must be the next unstarted over |
 | GET | `/api/matches/:id/leaderboard` | Ranked fans by points |
-| GET | `/api/matches/:id/chat?limit=50` | Latest chat messages |
+| GET | `/api/matches/:id/chat?limit=50` | Latest chat messages; persisted history is cleared whenever the API starts |
 | POST | `/api/matches/:id/chat` | Bearer token. `{text}`; 1-500 chars, max 5 messages per 10 seconds |
+| POST | `/api/matches/:id/ask` | `{question}`; answers supported scorecard questions from stored match data |
+| GET | `/api/matches/:id/summaries?limit=5` | Recent completed-innings summaries and three highlights each |
 
-Chat always uses the local abuse blocklist. Set `GROQ_API_KEY` in `server/.env` to enable optional LLM moderation; classifier timeouts/errors fail open after the blocklist check.
+Chat always uses the local abuse blocklist. Set `GEMINI_API_KEY` in `server/.env` to enable Gemini moderation, AI ball commentary, and AI question classification. `GEMINI_MODEL` defaults to `gemini-helium`. Commentary falls back to a delivery-facts template if the key is missing or the provider fails. Ask-match answers are assembled from the stored scorecard; the model classifies the question but never supplies score values. Without a key, supported questions use local matching. Gemini Free Tier prompts and responses may be used to improve Google's products, and its limits vary by project; avoid sending sensitive user data and check the active limits in AI Studio.
+
+## Multi-instance fan-out and innings summaries
+Redis pub/sub carries ball, chat, leaderboard, commentary, and innings-summary events between API instances. Set the same `REDIS_URL` on each instance; local Docker Compose publishes Redis at `127.0.0.1:6380`. If `REDIS_URL` is unset, WebSocket fan-out is local to that one process.
+
+Run `npm run db:init` once after updating to create the `innings_summaries` table. Completed innings are summarized into three highlights, stored in MySQL, returned by the summaries endpoint, and broadcast to connected clients. Gemini is used when configured; scorecard-derived highlights are used otherwise.
+
+When running more than one API instance, only one should run the ball simulator. Keep `SIM_AUTOSTART=true` on that instance and set `SIM_AUTOSTART=false` on replicas. The deployment/load balancer must forward WebSocket upgrades to the API instances.
 
 ## Data model decisions
 - `balls` has `UNIQUE(match_id, seq)`; `seq` only ever increases. The scorecard is always derived from `balls`, never from stored counters.

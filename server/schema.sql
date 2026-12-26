@@ -82,6 +82,19 @@ CREATE TABLE IF NOT EXISTS chat_messages (
   CONSTRAINT fk_chat_user  FOREIGN KEY (user_id)  REFERENCES users (id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+CREATE TABLE IF NOT EXISTS innings_summaries (
+  match_id       VARCHAR(50) NOT NULL,
+  innings_no     SMALLINT UNSIGNED NOT NULL,
+  team_name      VARCHAR(100) NOT NULL,
+  runs           INT UNSIGNED NOT NULL,
+  wickets        TINYINT UNSIGNED NOT NULL,
+  overs          VARCHAR(10) NOT NULL,
+  highlights     JSON NOT NULL,
+  created_at     TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  PRIMARY KEY (match_id, innings_no),
+  CONSTRAINT fk_summary_match FOREIGN KEY (match_id) REFERENCES matches (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 -- The always-live demo match.
 INSERT IGNORE INTO matches (id, name, team_a, team_b, status, overs_per_innings)
 VALUES ('demo', 'Mumbai Mavericks vs Delhi Dynamos (Live Demo)', 'Mumbai Mavericks', 'Delhi Dynamos', 'live', 10);
