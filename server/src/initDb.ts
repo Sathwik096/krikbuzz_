@@ -9,6 +9,7 @@ async function main() {
   const conn = await mysql.createConnection({
     uri: config.databaseUrl,
     multipleStatements: true,
+    connectTimeout: 10_000,
     charset: 'utf8mb4',
     ssl: config.dbSsl ? { minVersion: 'TLSv1.2', rejectUnauthorized: true } : undefined,
   });

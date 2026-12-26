@@ -13,7 +13,8 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "load:test": "node scripts/load-test.js",
-    "db:init": "tsx src/initDb.ts"
+    "db:init": "tsx src/initDb.ts",
+    "db:init:prod": "node dist/initDb.js"
   },
   "engines": {
     "node": ">=20"

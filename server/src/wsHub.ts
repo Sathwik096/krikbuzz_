@@ -10,6 +10,8 @@ import { toWire, type Ball } from './types';
 const PING_INTERVAL_MS = 30_000;
 const SEND_BUFFER_LIMIT = 1024 * 1024;
 const RING_SIZE = 200;
+const DEFAULT_MAX_CONNECTIONS = 2000;
+const MAX_MATCH_ID_LENGTH = 50;
 
 interface HubSocket extends WebSocket {
   isAlive: boolean;
@@ -24,6 +26,8 @@ export interface WsHubOptions {
   server: HttpServer;
   pool: Pool;
   transport?: HubFanoutTransport;
+  allowedOrigins?: string[];
+  maxConnections?: number;
 }
 
 export interface HubFanoutTransport {
@@ -38,13 +42,33 @@ export class WsHub {
   private readonly ring = new Map<string, Ball[]>();
   private readonly pingTimer: NodeJS.Timeout;
   private readonly instanceId = randomUUID();
+  private readonly maxConnections: number;
+  private readonly allowedOrigins: Set<string> | null;
 
   constructor(private readonly opts: WsHubOptions) {
+    this.maxConnections = opts.maxConnections ?? DEFAULT_MAX_CONNECTIONS;
+    this.allowedOrigins = opts.allowedOrigins ? new Set(opts.allowedOrigins) : null;
     this.wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
 
     opts.server.on('upgrade', (request, socket, head) => {
-      const url = new URL(request.url ?? '/', 'http://localhost');
+      let url: URL;
+      try {
+        url = new URL(request.url ?? '/', 'http://localhost');
+      } catch {
+        socket.destroy();
+        return;
+      }
       if (url.pathname !== '/ws') {
+        socket.destroy();
+        return;
+      }
+      if (!this.isOriginAllowed(request)) {
+        socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      if (this.clientCount >= this.maxConnections) {
+        socket.write('HTTP/1.1 503 Service Unavailable\r\n\r\n');
         socket.destroy();
         return;
       }
@@ -72,6 +96,26 @@ export class WsHub {
     this.pingTimer.unref();
   }
 
+  get clientCount(): number {
+    let total = 0;
+    for (const room of this.rooms.values()) total += room.size;
+    return total;
+  }
+
+  private isOriginAllowed(request: IncomingMessage): boolean {
+    if (!this.allowedOrigins) return true;
+    const origin = request.headers.origin;
+    if (!origin) return true;
+    if (this.allowedOrigins.has(origin)) return true;
+    const host = request.headers.host;
+    if (!host) return false;
+    try {
+      return new URL(origin).host === host;
+    } catch {
+      return false;
+    }
+  }
+
   async start(): Promise<void> {
     await this.opts.transport?.subscribe((message) => this.receiveRemote(message));
   }
@@ -87,44 +131,61 @@ export class WsHub {
       socket.isAlive = true;
     });
     socket.on('close', () => this.remove(socket));
-
-    const url = new URL(request.url ?? '/', 'http://localhost');
-    const matchId = url.searchParams.get('matchId')?.trim();
-    if (!matchId) {
-      socket.close(1008, 'matchId is required');
-      return;
-    }
-
-    const sinceParam = url.searchParams.get('since');
-    let since = 0;
-    if (sinceParam !== null) {
-      if (!/^\d+$/.test(sinceParam)) {
-        socket.close(1008, 'since must be a non-negative integer');
-        return;
-      }
-      since = Number(sinceParam);
-    } else {
-      const latest = await getLastBall(this.opts.pool, matchId);
-      since = latest?.seq ?? 0;
-    }
-
-    socket.matchId = matchId;
-    socket.lastSent = since;
-
-    let room = this.rooms.get(matchId);
-    if (!room) {
-      room = new Set();
-      this.rooms.set(matchId, room);
-    }
-    room.add(socket);
+    socket.on('error', (err) => {
+      console.warn('[ws] Socket error:', err.message);
+      this.remove(socket);
+    });
 
     try {
+      const url = new URL(request.url ?? '/', 'http://localhost');
+      const matchId = url.searchParams.get('matchId')?.trim();
+      if (!matchId || matchId.length > MAX_MATCH_ID_LENGTH) {
+        socket.close(1008, 'matchId is required');
+        return;
+      }
+
+      const sinceParam = url.searchParams.get('since');
+      let since = 0;
+      if (sinceParam !== null) {
+        if (!/^\d+$/.test(sinceParam)) {
+          socket.close(1008, 'since must be a non-negative integer');
+          return;
+        }
+        const parsedSince = Number(sinceParam);
+        if (!Number.isSafeInteger(parsedSince)) {
+          socket.close(1008, 'since must be a safe integer');
+          return;
+        }
+        since = parsedSince;
+      } else {
+        const latest = await getLastBall(this.opts.pool, matchId);
+        since = latest?.seq ?? 0;
+      }
+
+      if (socket.readyState !== WebSocket.OPEN) return;
+
+      socket.matchId = matchId;
+      socket.lastSent = since;
+
+      let room = this.rooms.get(matchId);
+      if (!room) {
+        room = new Set();
+        this.rooms.set(matchId, room);
+      }
+      room.add(socket);
+
       const ring = this.ring.get(matchId);
       const ringCanCover =
         ring && ring.length > 0 && ring[0].seq <= since + 1 && ring.some((ball) => ball.seq > since);
       const replay = ringCanCover
         ? ring.filter((ball) => ball.seq > since)
         : await getBallsSince(this.opts.pool, matchId, since);
+
+      if (socket.readyState !== WebSocket.OPEN) {
+        this.remove(socket);
+        return;
+      }
+
       for (const ball of replay) {
         if (ball.seq > socket.lastSent) this.send(socket, JSON.stringify(toWireWithType(ball)), ball.seq);
       }
@@ -136,8 +197,11 @@ export class WsHub {
       for (const event of socket.liveEvents) this.sendEvent(socket, event);
       socket.liveEvents = [];
     } catch (err) {
-      console.error('[ws] replay failed', err);
-      socket.close(1011, 'Replay failed');
+      console.error('[ws] connection/replay failed', err);
+      this.remove(socket);
+      if (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING) {
+        socket.close(1011, 'Replay failed');
+      }
     }
   }
 
@@ -252,7 +316,15 @@ export class WsHub {
 
   async close(): Promise<void> {
     clearInterval(this.pingTimer);
-    this.wss.close();
+    for (const sockets of this.rooms.values()) {
+      for (const socket of sockets) {
+        if (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING) {
+          socket.close(1001, 'Server shutting down');
+        }
+      }
+    }
+    this.rooms.clear();
+    await new Promise<void>((resolve) => this.wss.close(() => resolve()));
     await this.opts.transport?.close();
   }
 }

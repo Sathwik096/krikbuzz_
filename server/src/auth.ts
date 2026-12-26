@@ -44,7 +44,11 @@ interface PublicUser {
 }
 
 export function signToken(user: PublicUser, secret: string): string {
-  return jwt.sign({ role: user.role, name: user.name }, secret, { subject: String(user.id), expiresIn: '7d' });
+  return jwt.sign({ role: user.role, name: user.name }, secret, {
+    algorithm: 'HS256',
+    subject: String(user.id),
+    expiresIn: '7d',
+  });
 }
 
 /** Bearer-token middleware. The role comes from the signed token, never from the request body. */
@@ -54,9 +58,11 @@ export function requireAuth(secret: string) {
     const [scheme, token] = header.split(' ');
     if (scheme?.toLowerCase() !== 'bearer' || !token) return next(new HttpError(401, 'Missing bearer token'));
     try {
-      const claims = jwt.verify(token, secret) as jwt.JwtPayload;
+      const claims = jwt.verify(token, secret, { algorithms: ['HS256'] }) as jwt.JwtPayload;
+      const id = Number(claims.sub);
+      if (!Number.isSafeInteger(id) || id <= 0) return next(new HttpError(401, 'Invalid or expired token'));
       const role: Role = claims.role === 'admin' ? 'admin' : 'fan';
-      req.user = { id: Number(claims.sub), role, name: String(claims.name ?? '') };
+      req.user = { id, role, name: String(claims.name ?? '') };
       next();
     } catch {
       next(new HttpError(401, 'Invalid or expired token'));

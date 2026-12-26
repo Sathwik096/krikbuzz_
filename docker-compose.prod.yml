@@ -1,0 +1,72 @@
+# Production stack for a single VPS (e.g., Oracle Cloud Always Free Ampere A1 VM).
+# Usage:
+#   cp server/.env.example .env.prod   # fill in MYSQL_ROOT_PASSWORD, MYSQL_PASSWORD, JWT_SECRET, ADMIN_*
+#   docker compose -f docker-compose.prod.yml --env-file .env.prod up -d --build
+services:
+  mysql:
+    image: mysql:8.0
+    restart: unless-stopped
+    command: --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?set MYSQL_ROOT_PASSWORD}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-krikbuzz}
+      MYSQL_USER: ${MYSQL_USER:-krikbuzz}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?set MYSQL_PASSWORD}
+    volumes:
+      - mysql_prod_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u$$MYSQL_USER -p$$MYSQL_PASSWORD"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      DATABASE_URL: mysql://${MYSQL_USER:-krikbuzz}:${MYSQL_PASSWORD}@mysql:3306/${MYSQL_DATABASE:-krikbuzz}
+      DB_SSL: "false"
+      DB_CONNECTION_LIMIT: ${DB_CONNECTION_LIMIT:-10}
+      JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET}
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      ADMIN_NAME: ${ADMIN_NAME:-Admin}
+      CORS_ORIGIN: ${CORS_ORIGIN:-}
+      TRUST_PROXY: "1"
+      CLEAR_CHAT_ON_START: "false"
+      SIM_AUTOSTART: ${SIM_AUTOSTART:-true}
+      SIM_INTERVAL_MS: ${SIM_INTERVAL_MS:-5000}
+      SIM_OVERS: ${SIM_OVERS:-10}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-helium}
+      AI_COMMENTARY: ${AI_COMMENTARY:-false}
+    expose:
+      - "3000"
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      - app
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      SITE_ADDRESS: ${SITE_ADDRESS:-:80}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  mysql_prod_data:
+  caddy_data:
+  caddy_config:

@@ -1,0 +1,8 @@
+# Set SITE_ADDRESS to your domain (e.g. krikbuzz.example.com) for automatic HTTPS.
+# Leave as :80 for plain HTTP testing over an IP address.
+{$SITE_ADDRESS::80} {
+	encode gzip zstd
+
+	# Caddy proxies WebSocket upgrades on /ws automatically.
+	reverse_proxy app:3000
+}

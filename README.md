@@ -32,6 +32,7 @@ For the client, run `npm install` in `client`, then `npm run dev` there (Vite pr
 | Method | Path | Notes |
 |---|---|---|
 | GET | `/api/health` | `{ "status": "ok" }` |
+| GET | `/api/ready` | Checks database connectivity (`200` / `503`) |
 | POST | `/api/auth/signup` | `{email,password,name}` → `{token,user}` (201). 409 if the email exists |
 | POST | `/api/auth/login` | `{email,password}` → `{token,user}` |
 | GET | `/api/auth/me` | Bearer token |
@@ -43,7 +44,7 @@ For the client, run `npm install` in `client`, then `npm run dev` there (Vite pr
 | GET | `/api/matches/:id/predictions` | Bearer token. Returns this fan's prediction target and current prediction |
 | POST | `/api/matches/:id/predictions` | Bearer token. `{innings,over,bucket}`; target must be the next unstarted over |
 | GET | `/api/matches/:id/leaderboard` | Ranked fans by points |
-| GET | `/api/matches/:id/chat?limit=50` | Latest chat messages; persisted history is cleared whenever the API starts |
+| GET | `/api/matches/:id/chat?limit=50` | Latest chat messages (persisted across restarts unless `CLEAR_CHAT_ON_START=true`) |
 | POST | `/api/matches/:id/chat` | Bearer token. `{text}`; 1-500 chars, max 5 messages per 10 seconds |
 | POST | `/api/matches/:id/ask` | `{question}`; answers supported scorecard questions from stored match data |
 | GET | `/api/matches/:id/summaries?limit=5` | Recent completed-innings summaries and three highlights each |
@@ -56,6 +57,17 @@ Redis pub/sub carries ball, chat, leaderboard, commentary, and innings-summary e
 Run `npm run db:init` once after updating to create the `innings_summaries` table. Completed innings are summarized into three highlights, stored in MySQL, returned by the summaries endpoint, and broadcast to connected clients. Gemini is used when configured; scorecard-derived highlights are used otherwise.
 
 When running more than one API instance, only one should run the ball simulator. Keep `SIM_AUTOSTART=true` on that instance and set `SIM_AUTOSTART=false` on replicas. The deployment/load balancer must forward WebSocket upgrades to the API instances.
+
+## Production Deployment
+- **Oracle Cloud Always Free / VPS (recommended, no sleep):**
+  ```bash
+  cp server/.env.example .env.prod   # set MYSQL_ROOT_PASSWORD, MYSQL_PASSWORD, JWT_SECRET, ADMIN_*, SITE_ADDRESS
+  docker compose -f docker-compose.prod.yml --env-file .env.prod up -d --build
+  ```
+  Runs the multi-stage `Dockerfile`, MySQL 8, and Caddy (automatic HTTPS + WebSocket upgrades on `/ws`).
+- **Render Free + TiDB Cloud Starter (no credit card):**
+  Deploy using `render.yaml`, set `DATABASE_URL` (with `DB_SSL=true`), `ADMIN_EMAIL`, and `ADMIN_PASSWORD`. Consider setting `SIM_INTERVAL_MS=5000` (or higher) and `AI_COMMENTARY=false` to conserve database writes and Gemini quota.
+- **Standalone Docker:** `docker build -t krikbuzz-live .` builds the React client and Node server into a single non-root image that applies `schema.sql` idempotently on startup before executing `node dist/index.js`.
 
 ## Data model decisions
 - `balls` has `UNIQUE(match_id, seq)`; `seq` only ever increases. The scorecard is always derived from `balls`, never from stored counters.

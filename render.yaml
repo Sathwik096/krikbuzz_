@@ -1,0 +1,41 @@
+# Render Blueprint for free single-service deployment paired with TiDB Cloud Starter (MySQL-compatible).
+services:
+  - type: web
+    name: krikbuzz-live
+    runtime: node
+    plan: free
+    region: singapore
+    buildCommand: npm --prefix client ci --include=dev && npm --prefix server ci --include=dev && npm --prefix server run build:all
+    startCommand: node server/dist/initDb.js && exec node server/dist/index.js
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: NODE_VERSION
+        value: "20"
+      - key: DATABASE_URL
+        sync: false # TiDB Cloud Starter MySQL connection string (Singapore)
+      - key: DB_SSL
+        value: "true"
+      - key: DB_CONNECTION_LIMIT
+        value: "10"
+      - key: JWT_SECRET
+        generateValue: true
+      - key: ADMIN_EMAIL
+        sync: false
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: ADMIN_NAME
+        value: Admin
+      - key: CLEAR_CHAT_ON_START
+        value: "false"
+      - key: TRUST_PROXY
+        value: "1"
+      - key: SIM_AUTOSTART
+        value: "true"
+      - key: SIM_INTERVAL_MS
+        value: "5000"
+      - key: SIM_OVERS
+        value: "10"
+      - key: AI_COMMENTARY
+        value: "false"

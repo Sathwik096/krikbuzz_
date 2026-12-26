@@ -6,7 +6,12 @@ export type { Pool };
 export function createPool(url: string, opts: { ssl?: boolean; connectionLimit?: number } = {}): Pool {
   return mysql.createPool({
     uri: url,
-    connectionLimit: opts.connectionLimit ?? 20,
+    connectionLimit: opts.connectionLimit ?? 10,
+    waitForConnections: true,
+    queueLimit: 0,
+    enableKeepAlive: true,
+    keepAliveInitialDelay: 10_000,
+    connectTimeout: 10_000,
     charset: 'utf8mb4',
     timezone: 'Z', // store and read all timestamps as UTC
     ssl: opts.ssl ? { minVersion: 'TLSv1.2', rejectUnauthorized: true } : undefined,

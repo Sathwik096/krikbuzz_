@@ -1,6 +1,7 @@
 server/node_modules/
 dist/
 server/.env
+.env.prod
 *.log
 .DS_Store
 coverage/

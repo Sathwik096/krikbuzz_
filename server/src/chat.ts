@@ -9,8 +9,19 @@ const chatSchema = z.object({ text: z.string().trim().min(1).max(500) });
 const limitSchema = z.coerce.number().int().min(1).max(100);
 const WINDOW_MS = 10_000;
 const MESSAGE_LIMIT = 5;
+const MAX_RATE_LIMIT_USERS = 10_000;
 const blockedTerms = ['fuck', 'shit', 'bitch', 'asshole', 'cunt', 'whore'];
 const messageTimes = new Map<number, number[]>();
+
+const pruneTimer = setInterval(() => {
+  const now = Date.now();
+  for (const [userId, times] of messageTimes) {
+    const recent = times.filter((time) => now - time < WINDOW_MS);
+    if (recent.length === 0) messageTimes.delete(userId);
+    else if (recent.length !== times.length) messageTimes.set(userId, recent);
+  }
+}, 60_000);
+pruneTimer.unref();
 
 export interface ChatMessage {
   type: 'chat';
@@ -44,6 +55,10 @@ function consumeRateLimit(userId: number, now = Date.now()): number {
   if (recent.length >= MESSAGE_LIMIT) {
     messageTimes.set(userId, recent);
     return Math.max(1, Math.ceil((WINDOW_MS - (now - recent[0])) / 1000));
+  }
+  if (!messageTimes.has(userId) && messageTimes.size >= MAX_RATE_LIMIT_USERS) {
+    const oldest = messageTimes.keys().next().value;
+    if (oldest !== undefined) messageTimes.delete(oldest);
   }
   recent.push(now);
   messageTimes.set(userId, recent);

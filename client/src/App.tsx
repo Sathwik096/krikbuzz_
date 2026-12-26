@@ -126,6 +126,14 @@ function formatDelivery(ball: Ball) {
   return `${ball.totalRuns} run${ball.totalRuns === 1 ? '' : 's'}`
 }
 
+async function readJsonResponse<T = Record<string, unknown>>(response: Response): Promise<T | null> {
+  try {
+    return await response.json() as T
+  } catch {
+    return null
+  }
+}
+
 function App() {
   const [match, setMatch] = useState<Match | null>(null)
   const [innings, setInnings] = useState<Innings[]>([])
@@ -195,6 +203,13 @@ function App() {
     let socket: WebSocket | null = null
     let reconnectTimer: number | undefined
     let refreshTimer: number | undefined
+    let reconnectAttempts = 0
+
+    const nextReconnectDelay = () => {
+      const base = Math.min(15_000, 1000 * 2 ** Math.min(reconnectAttempts, 4))
+      reconnectAttempts += 1
+      return base + Math.floor(Math.random() * 500)
+    }
 
     const loadHistory = async () => {
       const matchResponse = await fetch('/api/matches/demo')
@@ -216,14 +231,22 @@ function App() {
       setStatus(lastSeq.current ? 'reconnecting' : 'connecting')
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
       socket = new WebSocket(`${protocol}//${window.location.host}/ws?matchId=demo&since=${lastSeq.current}`)
-      socket.onopen = () => setStatus('live')
+      socket.onopen = () => {
+        reconnectAttempts = 0
+        setStatus('live')
+      }
       socket.onmessage = (event) => {
-        const message = JSON.parse(event.data) as
+        let message:
           | Ball
           | (ChatMessage & { type: 'chat' })
           | { type: 'leaderboard'; leaderboard: LeaderboardEntry[] }
           | { type: 'commentary'; seq: number; commentary: string }
           | { type: 'inningsSummary'; summary: InningsSummary }
+        try {
+          message = JSON.parse(event.data)
+        } catch {
+          return
+        }
         if (message.type === 'ball' && message.seq && message.seq > lastSeq.current) {
           const ball = message as Ball
           lastSeq.current = ball.seq
@@ -256,7 +279,7 @@ function App() {
       socket.onclose = () => {
         if (cancelled) return
         setStatus('reconnecting')
-        reconnectTimer = window.setTimeout(connect, 1000)
+        reconnectTimer = window.setTimeout(connect, nextReconnectDelay())
       }
       socket.onerror = () => socket?.close()
     }
@@ -272,7 +295,7 @@ function App() {
           if (cancelled) return
           setError(caught instanceof Error ? caught.message : 'Unable to connect')
           setStatus('reconnecting')
-          reconnectTimer = window.setTimeout(bootstrap, 2000)
+          reconnectTimer = window.setTimeout(bootstrap, nextReconnectDelay())
         })
     }
     bootstrap()
@@ -286,23 +309,29 @@ function App() {
   }, [loadChat, loadInningsSummaries, loadLeaderboard, loadMatch, loadScorecard])
 
   useEffect(() => {
-    if (!token) {
-      setUser(null)
-      setPredictionStatus(null)
-      return
-    }
+    if (!token) return
+    let cancelled = false
     void fetch('/api/auth/me', { headers: { Authorization: `Bearer ${token}` } })
       .then(async (response) => {
         if (!response.ok) throw new Error('Session expired. Please sign in again.')
-        const data = await response.json()
-        setUser(data.user)
-        setAuthError('')
+        const data = await readJsonResponse<{ user: AuthUser }>(response)
+        if (!data?.user) throw new Error('Unable to verify your session')
+        if (!cancelled) {
+          setUser(data.user)
+          setAuthError('')
+        }
       })
       .catch((caught: unknown) => {
+        if (cancelled) return
         setToken('')
+        setUser(null)
+        setPredictionStatus(null)
         window.localStorage.removeItem('krikbuzz-token')
         setAuthError(caught instanceof Error ? caught.message : 'Unable to verify your session')
       })
+    return () => {
+      cancelled = true
+    }
   }, [token])
 
   useEffect(() => {
@@ -334,8 +363,8 @@ function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
       })
-      const data = await response.json()
-      if (!response.ok) throw new Error(data.error ?? 'Unable to sign in')
+      const data = await readJsonResponse<{ token?: string; user?: AuthUser; error?: string }>(response)
+      if (!response.ok || !data?.token || !data.user) throw new Error(data?.error ?? 'Unable to sign in')
       window.localStorage.setItem('krikbuzz-token', data.token)
       setUser(data.user)
       setToken(data.token)
@@ -357,9 +386,9 @@ function App() {
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({ ...predictionStatus.target, bucket: selectedBucket }),
       })
-      const data = await response.json()
-      if (!response.ok) throw new Error(data.error ?? 'Unable to submit prediction')
-      setPredictionStatus((current) => current ? { ...current, prediction: data.prediction } : current)
+      const data = await readJsonResponse<{ prediction?: Prediction; error?: string }>(response)
+      if (!response.ok || !data?.prediction) throw new Error(data?.error ?? 'Unable to submit prediction')
+      setPredictionStatus((current) => current ? { ...current, prediction: data.prediction! } : current)
     } catch (caught) {
       setEngagementError(caught instanceof Error ? caught.message : 'Unable to submit prediction')
     } finally {
@@ -378,11 +407,11 @@ function App() {
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({ text: chatText }),
       })
-      const data = await response.json()
-      if (!response.ok) throw new Error(data.error ?? 'Unable to send message')
-      setChatMessages((current) => current.some((item) => item.id === data.message.id)
+      const data = await readJsonResponse<{ message?: ChatMessage; error?: string }>(response)
+      if (!response.ok || !data?.message) throw new Error(data?.error ?? 'Unable to send message')
+      setChatMessages((current) => current.some((item) => item.id === data.message!.id)
         ? current
-        : [...current, data.message].slice(-50))
+        : [...current, data.message!].slice(-50))
       setChatText('')
     } catch (caught) {
       setEngagementError(caught instanceof Error ? caught.message : 'Unable to send message')
@@ -403,8 +432,8 @@ function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ question: askQuestion }),
       })
-      const data = await response.json()
-      if (!response.ok) throw new Error(data.error ?? 'Unable to answer that question')
+      const data = await readJsonResponse<{ answer?: string; error?: string }>(response)
+      if (!response.ok || !data?.answer) throw new Error(data?.error ?? 'Unable to answer that question')
       setAskAnswer(data.answer)
     } catch (caught) {
       setAskError(caught instanceof Error ? caught.message : 'Unable to ask about the match')
