@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import './App.css'
+import { EventOverlay } from './EventOverlay'
+import type { MatchEvent } from './EventOverlay'
 
 interface Ball {
   type: 'ball'
@@ -160,8 +162,10 @@ function App() {
   const [askBusy, setAskBusy] = useState(false)
   const [engagementError, setEngagementError] = useState('')
   const [engagementBusy, setEngagementBusy] = useState(false)
+  const [matchEvent, setMatchEvent] = useState<MatchEvent | null>(null)
   const lastSeq = useRef(0)
   const predictionKey = useRef('')
+  const eventTimer = useRef<number | undefined>(undefined)
 
   const loadMatch = useCallback(async () => {
     const response = await fetch('/api/matches/demo')
@@ -251,6 +255,36 @@ function App() {
           const ball = message as Ball
           lastSeq.current = ball.seq
           setBalls((current) => [{ ...ball, commentaryPending: true }, ...current].slice(0, 100))
+          const nextEvent: MatchEvent | null = ball.wicket
+            ? {
+                seq: ball.seq,
+                kind: 'wicket',
+                batter: ball.wicket.playerOut,
+                bowler: ball.bowler,
+                detail: `${ball.wicket.playerOut} · ${ball.wicket.kind} (${ball.bowler})`,
+              }
+            : ball.runs === 6
+              ? {
+                  seq: ball.seq,
+                  kind: 'six',
+                  batter: ball.batter,
+                  bowler: ball.bowler,
+                  detail: `${ball.batter} clears the rope off ${ball.bowler}`,
+                }
+              : ball.runs === 4
+                ? {
+                    seq: ball.seq,
+                    kind: 'four',
+                    batter: ball.batter,
+                    bowler: ball.bowler,
+                    detail: `${ball.batter} finds the boundary off ${ball.bowler}`,
+                  }
+                : null
+          if (nextEvent) {
+            setMatchEvent(nextEvent)
+            window.clearTimeout(eventTimer.current)
+            eventTimer.current = window.setTimeout(() => setMatchEvent(null), 2400)
+          }
           window.clearTimeout(refreshTimer)
           refreshTimer = window.setTimeout(() => {
             void Promise.all([loadMatch(), loadScorecard()])
@@ -304,6 +338,7 @@ function App() {
       cancelled = true
       if (reconnectTimer) window.clearTimeout(reconnectTimer)
       window.clearTimeout(refreshTimer)
+      window.clearTimeout(eventTimer.current)
       socket?.close()
     }
   }, [loadChat, loadInningsSummaries, loadLeaderboard, loadMatch, loadScorecard])
@@ -516,25 +551,28 @@ function App() {
           </span>
         </div>
 
-        <div className="scoreboard" aria-label="Match score">
-          {[match?.teamA, match?.teamB].map((team, index) => {
-            if (!team) return null
-            const score = innings.find((item) => item.innings % 2 === (index === 0 ? 1 : 0))
-            const isBatting = team === battingTeam
-            return (
-              <div className={`team-score ${isBatting ? 'batting' : ''}`} key={team}>
-                <span className={`team-crest crest-${index}`}>{initials(team)}</span>
-                <div className="team-details">
-                  <strong>{team}</strong>
-                  {isBatting && <small>Batting</small>}
+        <div className="scoreboard-stage">
+          <div className="scoreboard" aria-label="Match score">
+            {[match?.teamA, match?.teamB].map((team, index) => {
+              if (!team) return null
+              const score = innings.find((item) => item.innings % 2 === (index === 0 ? 1 : 0))
+              const isBatting = team === battingTeam
+              return (
+                <div className={`team-score ${isBatting ? 'batting' : ''}`} key={team}>
+                  <span className={`team-crest crest-${index}`}>{initials(team)}</span>
+                  <div className="team-details">
+                    <strong>{team}</strong>
+                    {isBatting && <small>Batting</small>}
+                  </div>
+                  <div className="score-value">
+                    <b>{score ? `${score.runs}/${score.wickets}` : '—'}</b>
+                    {score && <small>{score.overs} overs</small>}
+                  </div>
                 </div>
-                <div className="score-value">
-                  <b>{score ? `${score.runs}/${score.wickets}` : '—'}</b>
-                  {score && <small>{score.overs} overs</small>}
-                </div>
-              </div>
-            )
-          })}
+              )
+            })}
+          </div>
+          <EventOverlay event={matchEvent} />
         </div>
 
         <div className="match-summary">
