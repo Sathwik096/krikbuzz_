@@ -57,6 +57,8 @@ export function createApp({
         imgSrc: ["'self'", 'data:'],
         connectSrc: ["'self'", 'ws:', 'wss:'],
         fontSrc: ["'self'", 'data:'],
+        workerSrc: ["'self'"],
+        manifestSrc: ["'self'"],
         objectSrc: ["'none'"],
         baseUri: ["'self'"],
         frameAncestors: ["'none'"],
@@ -123,6 +125,15 @@ export function createApp({
     if (fs.existsSync(assetsDir)) {
       app.use('/assets', express.static(assetsDir, { maxAge: '1y', immutable: true }));
     }
+    app.get('/sw.js', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-cache');
+      res.sendFile(path.join(clientDist, 'sw.js'));
+    });
+    app.get('/manifest.webmanifest', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-cache');
+      res.type('application/manifest+json');
+      res.sendFile(path.join(clientDist, 'manifest.webmanifest'));
+    });
     app.use(express.static(clientDist, {
       index: false,
       maxAge: '1h',

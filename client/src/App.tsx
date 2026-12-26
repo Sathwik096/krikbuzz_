@@ -112,6 +112,78 @@ interface LeaderboardEntry {
 type Tab = 'summary' | 'scorecard' | 'commentary' | 'predictions' | 'chat' | 'ask'
 type Bucket = Prediction['bucket']
 
+interface BeforeInstallPromptEvent extends Event {
+  prompt(): Promise<void>
+  userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>
+}
+
+interface SpeechRecognitionAlternativeLike {
+  transcript: string
+}
+
+interface SpeechRecognitionResultLike {
+  isFinal: boolean
+  0: SpeechRecognitionAlternativeLike
+}
+
+interface SpeechRecognitionEventLike extends Event {
+  results: ArrayLike<SpeechRecognitionResultLike>
+}
+
+interface SpeechRecognitionErrorEventLike extends Event {
+  error: string
+}
+
+interface SpeechRecognitionLike {
+  lang: string
+  continuous: boolean
+  interimResults: boolean
+  onresult: ((event: SpeechRecognitionEventLike) => void) | null
+  onerror: ((event: SpeechRecognitionErrorEventLike) => void) | null
+  onend: (() => void) | null
+  start(): void
+  stop(): void
+}
+
+type SpeechRecognitionCtor = new () => SpeechRecognitionLike
+
+interface OfflineSnapshot {
+  match: Match | null
+  innings: Innings[]
+  balls: Ball[]
+  inningsSummaries: InningsSummary[]
+  savedAt: string
+}
+
+const OFFLINE_CACHE_KEY = 'krikbuzz-offline-snapshot'
+const ALERTS_STORAGE_KEY = 'krikbuzz-wicket-alerts'
+
+function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
+  const win = window as unknown as {
+    SpeechRecognition?: SpeechRecognitionCtor
+    webkitSpeechRecognition?: SpeechRecognitionCtor
+  }
+  return win.SpeechRecognition ?? win.webkitSpeechRecognition ?? null
+}
+
+function readOfflineSnapshot(): OfflineSnapshot | null {
+  try {
+    const raw = window.localStorage.getItem(OFFLINE_CACHE_KEY)
+    if (!raw) return null
+    return JSON.parse(raw) as OfflineSnapshot
+  } catch {
+    return null
+  }
+}
+
+function writeOfflineSnapshot(snapshot: OfflineSnapshot) {
+  try {
+    window.localStorage.setItem(OFFLINE_CACHE_KEY, JSON.stringify(snapshot))
+  } catch {
+    // Ignore storage quota errors.
+  }
+}
+
 function initials(name: string) {
   return name.split(/\s+/).map((part) => part[0]).join('').slice(0, 3).toUpperCase()
 }
@@ -137,11 +209,12 @@ async function readJsonResponse<T = Record<string, unknown>>(response: Response)
 }
 
 function App() {
-  const [match, setMatch] = useState<Match | null>(null)
-  const [innings, setInnings] = useState<Innings[]>([])
-  const [balls, setBalls] = useState<Ball[]>([])
+  const [match, setMatch] = useState<Match | null>(() => readOfflineSnapshot()?.match ?? null)
+  const [innings, setInnings] = useState<Innings[]>(() => readOfflineSnapshot()?.innings ?? [])
+  const [balls, setBalls] = useState<Ball[]>(() => readOfflineSnapshot()?.balls ?? [])
   const [tab, setTab] = useState<Tab>('summary')
   const [status, setStatus] = useState<'connecting' | 'live' | 'reconnecting'>('connecting')
+  const [isOffline, setIsOffline] = useState(() => !navigator.onLine)
   const [error, setError] = useState('')
   const [token, setToken] = useState(() => window.localStorage.getItem('krikbuzz-token') ?? '')
   const [user, setUser] = useState<AuthUser | null>(null)
@@ -153,19 +226,68 @@ function App() {
   const [predictionStatus, setPredictionStatus] = useState<PredictionStatus | null>(null)
   const [selectedBucket, setSelectedBucket] = useState<Bucket | null>(null)
   const [leaderboard, setLeaderboard] = useState<LeaderboardEntry[]>([])
-  const [inningsSummaries, setInningsSummaries] = useState<InningsSummary[]>([])
+  const [inningsSummaries, setInningsSummaries] = useState<InningsSummary[]>(() => readOfflineSnapshot()?.inningsSummaries ?? [])
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([])
   const [chatText, setChatText] = useState('')
   const [askQuestion, setAskQuestion] = useState('')
   const [askAnswer, setAskAnswer] = useState('')
   const [askError, setAskError] = useState('')
   const [askBusy, setAskBusy] = useState(false)
+  const [listening, setListening] = useState(false)
   const [engagementError, setEngagementError] = useState('')
   const [engagementBusy, setEngagementBusy] = useState(false)
   const [matchEvent, setMatchEvent] = useState<MatchEvent | null>(null)
+  const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null)
+  const [alertsEnabled, setAlertsEnabled] = useState(() => (
+    typeof window !== 'undefined' &&
+    'Notification' in window &&
+    Notification.permission === 'granted' &&
+    window.localStorage.getItem(ALERTS_STORAGE_KEY) === 'true'
+  ))
+  const [alertsNotice, setAlertsNotice] = useState('')
   const lastSeq = useRef(0)
   const predictionKey = useRef('')
   const eventTimer = useRef<number | undefined>(undefined)
+  const alertsEnabledRef = useRef(alertsEnabled)
+  const recognitionRef = useRef<SpeechRecognitionLike | null>(null)
+  const speechSupported = typeof window !== 'undefined' && Boolean(getSpeechRecognitionCtor())
+  const notificationsSupported = typeof window !== 'undefined' && 'Notification' in window
+
+  useEffect(() => {
+    alertsEnabledRef.current = alertsEnabled
+  }, [alertsEnabled])
+
+  useEffect(() => {
+    const onOnline = () => setIsOffline(false)
+    const onOffline = () => setIsOffline(true)
+    const onInstallPrompt = (event: Event) => {
+      event.preventDefault()
+      setInstallPrompt(event as BeforeInstallPromptEvent)
+    }
+    const onInstalled = () => setInstallPrompt(null)
+    window.addEventListener('online', onOnline)
+    window.addEventListener('offline', onOffline)
+    window.addEventListener('beforeinstallprompt', onInstallPrompt)
+    window.addEventListener('appinstalled', onInstalled)
+    return () => {
+      window.removeEventListener('online', onOnline)
+      window.removeEventListener('offline', onOffline)
+      window.removeEventListener('beforeinstallprompt', onInstallPrompt)
+      window.removeEventListener('appinstalled', onInstalled)
+      recognitionRef.current?.stop()
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!match && innings.length === 0) return
+    writeOfflineSnapshot({
+      match,
+      innings,
+      balls: balls.slice(0, 50),
+      inningsSummaries: inningsSummaries.slice(0, 5),
+      savedAt: new Date().toISOString(),
+    })
+  }, [match, innings, balls, inningsSummaries])
 
   const loadMatch = useCallback(async () => {
     const response = await fetch('/api/matches/demo')
@@ -284,6 +406,23 @@ function App() {
             setMatchEvent(nextEvent)
             window.clearTimeout(eventTimer.current)
             eventTimer.current = window.setTimeout(() => setMatchEvent(null), 2400)
+          }
+          if (ball.wicket && alertsEnabledRef.current && 'Notification' in window && Notification.permission === 'granted') {
+            const title = `WICKET! ${ball.wicket.playerOut}`
+            const options: NotificationOptions = {
+              body: `${ball.wicket.kind} b ${ball.bowler} · Over ${ball.over}.${ball.ball}`,
+              icon: '/icon-192.png',
+              tag: `wicket-${ball.seq}`,
+            }
+            if ('serviceWorker' in navigator) {
+              void navigator.serviceWorker.ready
+                .then((registration) => registration.showNotification(title, options))
+                .catch(() => {
+                  try { new Notification(title, options) } catch { /* ignore */ }
+                })
+            } else {
+              try { new Notification(title, options) } catch { /* ignore */ }
+            }
           }
           window.clearTimeout(refreshTimer)
           refreshTimer = window.setTimeout(() => {
@@ -455,9 +594,9 @@ function App() {
     }
   }
 
-  const submitAsk = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault()
-    if (!askQuestion.trim() || askBusy) return
+  const runAsk = useCallback(async (rawQuestion: string) => {
+    const question = rawQuestion.trim()
+    if (!question || askBusy) return
     setAskBusy(true)
     setAskError('')
     setAskAnswer('')
@@ -465,7 +604,7 @@ function App() {
       const response = await fetch('/api/matches/demo/ask', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ question: askQuestion }),
+        body: JSON.stringify({ question }),
       })
       const data = await readJsonResponse<{ answer?: string; error?: string }>(response)
       if (!response.ok || !data?.answer) throw new Error(data?.error ?? 'Unable to answer that question')
@@ -475,6 +614,92 @@ function App() {
     } finally {
       setAskBusy(false)
     }
+  }, [askBusy])
+
+  const submitAsk = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    await runAsk(askQuestion)
+  }
+
+  const toggleVoiceAsk = () => {
+    if (listening) {
+      recognitionRef.current?.stop()
+      setListening(false)
+      return
+    }
+    const Ctor = getSpeechRecognitionCtor()
+    if (!Ctor) {
+      setAskError('Voice input is not supported in this browser. Try Chrome or Edge.')
+      return
+    }
+    setAskError('')
+    const recognition = new Ctor()
+    recognition.lang = 'en-IN'
+    recognition.continuous = false
+    recognition.interimResults = true
+    let finalTranscript = ''
+    recognition.onresult = (event) => {
+      let combined = ''
+      for (let i = 0; i < event.results.length; i++) {
+        const result = event.results[i]
+        combined += result[0].transcript
+        if (result.isFinal) finalTranscript += result[0].transcript
+      }
+      setAskQuestion(combined.trim().slice(0, 300))
+    }
+    recognition.onerror = (event) => {
+      if (event.error === 'not-allowed') setAskError('Microphone permission denied.')
+      else if (event.error === 'no-speech') setAskError('No speech detected. Try speaking again.')
+      else if (event.error !== 'aborted') setAskError('Voice input failed. Please type your question.')
+      setListening(false)
+    }
+    recognition.onend = () => {
+      setListening(false)
+      recognitionRef.current = null
+      const spoken = finalTranscript.trim().slice(0, 300)
+      if (spoken) void runAsk(spoken)
+    }
+    recognitionRef.current = recognition
+    try {
+      recognition.start()
+      setListening(true)
+    } catch {
+      setAskError('Unable to start microphone input.')
+      setListening(false)
+    }
+  }
+
+  const toggleWicketAlerts = async () => {
+    if (!notificationsSupported) return
+    setAlertsNotice('')
+    if (alertsEnabled) {
+      setAlertsEnabled(false)
+      window.localStorage.setItem(ALERTS_STORAGE_KEY, 'false')
+      return
+    }
+    if (Notification.permission === 'denied') {
+      setAlertsNotice('Notifications are blocked in your browser settings.')
+      return
+    }
+    const permission = Notification.permission === 'granted'
+      ? 'granted'
+      : await Notification.requestPermission()
+    if (permission === 'granted') {
+      setAlertsEnabled(true)
+      window.localStorage.setItem(ALERTS_STORAGE_KEY, 'true')
+      setAlertsNotice('Wicket alerts enabled.')
+    } else {
+      setAlertsEnabled(false)
+      window.localStorage.setItem(ALERTS_STORAGE_KEY, 'false')
+      setAlertsNotice('Wicket alerts were not enabled.')
+    }
+  }
+
+  const triggerInstall = async () => {
+    if (!installPrompt) return
+    await installPrompt.prompt()
+    const choice = await installPrompt.userChoice
+    if (choice.outcome === 'accepted') setInstallPrompt(null)
   }
 
   const signOut = () => {
@@ -528,16 +753,33 @@ function App() {
           <span className="brand-mark">K</span>
           <span>Krikbuzz <b>Live</b></span>
         </a>
-        <span className={`connection ${status}`} role="status" aria-live="polite">
+        <span className={`connection ${isOffline ? 'offline' : status}`} role="status" aria-live="polite">
           <i aria-hidden="true" />
-          {status === 'live' ? 'Live updates' : status === 'reconnecting' ? 'Reconnecting' : 'Connecting'}
+          {isOffline ? 'Offline' : status === 'live' ? 'Live updates' : status === 'reconnecting' ? 'Reconnecting' : 'Connecting'}
         </span>
+        {notificationsSupported && (
+          <button
+            className={`icon-pill ${alertsEnabled ? 'active' : ''}`}
+            type="button"
+            aria-pressed={alertsEnabled}
+            onClick={() => void toggleWicketAlerts()}
+            title={alertsEnabled ? 'Disable wicket notifications' : 'Enable wicket notifications'}
+          >
+            {alertsEnabled ? 'Alerts on' : 'Wicket alerts'}
+          </button>
+        )}
+        {installPrompt && (
+          <button className="icon-pill install-pill" type="button" onClick={() => void triggerInstall()}>
+            Install
+          </button>
+        )}
         {user && (
           <button className="account-button" type="button" onClick={signOut} title="Sign out">
             {user.name} · Sign out
           </button>
         )}
       </header>
+      {alertsNotice && <p className="header-notice" role="status">{alertsNotice}</p>}
 
       <section className="match-card" aria-label="Live cricket match">
         <div className="match-heading">
@@ -606,7 +848,12 @@ function App() {
           ))}
         </nav>
 
-        {error && <p className="error" role="alert">{error}</p>}
+        {isOffline && (
+          <p className="offline-banner" role="status">
+            Offline mode — showing the last saved scorecard. Live updates resume automatically when you reconnect.
+          </p>
+        )}
+        {error && !isOffline && <p className="error" role="alert">{error}</p>}
 
         <div className="tab-content" id="match-tabpanel" role="tabpanel" aria-labelledby={`tab-${tab}`} aria-live="polite">
           {tab === 'summary' && (
@@ -839,9 +1086,23 @@ function App() {
                   placeholder="Who is the top scorer?"
                   rows={3}
                 />
-                <button className="primary-button" type="submit" disabled={!askQuestion.trim() || askBusy}>
-                  {askBusy ? 'Checking scorecard…' : 'Ask'}
-                </button>
+                <div className="ask-actions">
+                  <button className="primary-button" type="submit" disabled={!askQuestion.trim() || askBusy}>
+                    {askBusy ? 'Checking scorecard…' : 'Ask'}
+                  </button>
+                  <button
+                    className={`voice-button ${listening ? 'listening' : ''}`}
+                    type="button"
+                    aria-pressed={listening}
+                    aria-label={listening ? 'Stop voice input' : 'Ask with voice'}
+                    disabled={!speechSupported || askBusy}
+                    onClick={toggleVoiceAsk}
+                    title={speechSupported ? 'Speak your question' : 'Voice input not supported in this browser'}
+                  >
+                    <i aria-hidden="true" />
+                    {listening ? 'Listening…' : 'Speak'}
+                  </button>
+                </div>
                 <small>{askQuestion.length}/300 · Try asking for the score, who is batting/bowling, top scorer, top bowler, run rate, or wickets.</small>
               </form>
               {askAnswer && <p className="ask-answer" role="status">{askAnswer}</p>}
