@@ -178,7 +178,21 @@ GitHub (main branch)
 
 ---
 
-## 6. Scaling Analysis: What Breaks First at 100,000 Fans?
+## 6. Key Trade-offs
+
+| Decision | Benefit | Trade-off |
+|---|---|---|
+| **Derive scorecard from `balls` (no mutable counters)** | Single source of truth; impossible for runs/wickets/overs to drift out of sync. | Slightly more read computation per innings (mitigated by limiting scorecard queries to the latest 2 innings). |
+| **Single-origin Express serving `client/dist`** | Zero CORS complexity, simpler free deployment (1 service), and same-host `wss://` upgrades. | Frontend isn't served from a separate edge CDN like Vercel (mitigated by `1y immutable` caching on hashed `/assets/*` and Service Worker caching). |
+| **200-ball in-memory ring buffer + MySQL fallback** | Fast reconnect replays with zero DB load for brief drops; durable replay for long outages. | Ring buffer is per-process and resets on restart (safe because MySQL holds the full history). |
+| **`SELECT ... FOR UPDATE` match row lock** | Strictly prevents race conditions on ball `seq` and late predictions at over boundaries. | Serializes writes per match; fine for dozens of matches, would need partitioning/event queues at massive write scale. |
+| **Intent-only LLM classification for Ask the Match** | Zero hallucinated scores or player stats; graceful local regex fallback when Gemini is unavailable. | Supports structured scorecard intents rather than open-ended tactical essays. |
+| **MySQL 8 / TiDB Cloud Starter + optional Redis** | Works with zero-cost managed serverless MySQL (`DB_SSL=true`) and single-process WS fan-out out of the box. | Requires enabling `REDIS_URL` before running multiple horizontal API replicas. |
+| **Render Free (Singapore) for live demo** | No credit card required, matched region to India & TiDB Singapore, auto-deploys from GitHub. | `0.1 vCPU` / `512 MB RAM`, `15 min` idle sleep (mitigated with `/api/health` keep-alive ping), `5 GB/mo` bandwidth. |
+
+---
+
+## 7. Scaling Analysis: What Breaks First at 100,000 Fans?
 
 1. **Single Node.js instance (WS fan-out & memory):** One process holding 100k TLS WebSocket connections saturates CPU (JSON serialization per socket), memory, and OS file descriptors.
    * *Fix:* Horizontally scale stateless WS edge instances behind an L4/L7 load balancer, keep `SIM_AUTOSTART=true` on a single writer/worker, and connect all instances through **Redis pub/sub** (already implemented in [`redisFanout.ts`](server/src/redisFanout.ts)).

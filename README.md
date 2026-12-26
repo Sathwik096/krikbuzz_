@@ -78,3 +78,29 @@ When running more than one API instance, only one should run the ball simulator.
 - `over` is **1-based** (over 1 is the first over). `ball` in a ball message is the number of legal balls completed in that over after the delivery (0 to 6).
 - The demo match loops forever by incrementing the innings number (1, 2, 3, ...). Nothing is deleted, so a reconnecting client's `seq` stays valid.
 - The simulator rebuilds its state from the database on start, so restarts resume with no seq gap.
+
+## Test Logins
+- **Fan account:** Sign up directly on the live app (Predictions / Fan chat tab) or via `POST /api/auth/signup` with any email, password (`>= 6` chars), and name. Every signup is assigned the `fan` role.
+- **Admin account:** Configured securely via `ADMIN_EMAIL` and `ADMIN_PASSWORD` environment variables (never hardcoded or committed to this public repository). Reviewers can request or use the admin test credentials provided in the submission form, or set their own in `server/.env` when running locally.
+
+## Feature Status
+| Requirement | Status | Notes |
+|---|---|---|
+| **M1** Auth & roles (`fan` / `admin`) | Done | `bcryptjs`, `HS256` JWT, server-side RBAC on `/simulate` |
+| **M2** Live feed & derived scorecard | Done | Sequenced `balls` table, legal-ball overs, 0-based `0.1` UI notation |
+| **M3** Realtime WS (`<1s` for 50 clients) + replay | Done | Verified 50/50 clients `<1s` (`max 798 ms`), `?since=<seq>`, ring buffer + stall watchdog |
+| **M4** Over predictions & live leaderboard | Done | Row-locked on over start, unique per fan/over, `10/3/0` scoring |
+| **M5** Fan chat, rate limit, moderation | Done | `5 msgs / 10 s` (`429`), profanity blocklist (`422`), Gemini moderation ready via `GEMINI_API_KEY` |
+| **M6** AI commentary & Ask the Match | Done | Non-blocking commentary + intent-only grounded Q&A (batting/bowling/top scorer/bowler/score/RR/overs/wickets) with local fallbacks |
+| **M7** Mobile UI, states, a11y | Done | Responsive down to 320px, loading/empty/error states, ARIA roles, `4`/`6`/`W` animations |
+| **G1** Multi-instance Redis pub/sub | Done (optional) | Enabled when `REDIS_URL` is set (`SIM_AUTOSTART=false` on replicas) |
+| **G2** Innings summary (3 highlights) | Done | Persisted in `innings_summaries` and broadcast on `inningsEnd` |
+| **Bonus** Wicket push notifications | Done | Opt-in browser Notification API + Service Worker notification click |
+| **Bonus** Offline PWA scorecard | Done | `manifest.webmanifest`, `sw.js` (network-first scorecard cache), `localStorage` snapshot, install prompt |
+| **Bonus** Voice "Ask the match" | Done | Web Speech API (`en-IN`), auto-submits spoken question |
+
+*Note: On the live Render Free deployment, `GEMINI_API_KEY` is intentionally kept unset and `AI_COMMENTARY=false` to avoid exposing/exhausting free-tier API quota; all AI features use deterministic grounded fallbacks until a key is added in Render's Environment settings.*
+
+## AI Usage Log
+- **Runtime AI (inside the app):** Optional **Google Gemini** (OpenAI-compatible endpoint, configurable via `GEMINI_API_KEY` and `GEMINI_MODEL`, default `gemini-helium`) for (1) non-blocking ball commentary, (2) fan chat abuse classification, (3) Ask the Match intent classification (never supplies score numbers), and (4) 3-highlight innings summaries — each with deterministic local fallbacks.
+- **Development assistance:** Used AI coding assistance for production hardening (`config.ts`, `rateLimit.ts`, `ErrorBoundary.tsx`, `wsHub.ts` stall watchdog), deployment configs (`Dockerfile`, `docker-compose.prod.yml`, `Caddyfile`, `render.yaml`), live event animations (`EventOverlay.tsx`), Ask Match batting/bowling intents, PWA/offline/wicket-alerts/voice features, live endpoint verification, and documentation (`README.md`, `ARCHITECTURE.md`). All generated code was typechecked, linted, built, unit-tested (40 passing), and verified live on Render.
