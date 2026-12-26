@@ -7,7 +7,7 @@ import type { Pool } from './db';
 import { getBallsSince, getLastBall } from './ballsRepo';
 import { toWire, type Ball } from './types';
 
-const PING_INTERVAL_MS = 30_000;
+const PING_INTERVAL_MS = 15_000;
 const SEND_BUFFER_LIMIT = 1024 * 1024;
 const RING_SIZE = 200;
 const DEFAULT_MAX_CONNECTIONS = 2000;
@@ -85,7 +85,8 @@ export class WsHub {
       for (const sockets of this.rooms.values()) {
         for (const socket of sockets) {
           if (!socket.isAlive) {
-            socket.close(1001, 'Ping timeout');
+            socket.terminate();
+            this.remove(socket);
             continue;
           }
           socket.isAlive = false;

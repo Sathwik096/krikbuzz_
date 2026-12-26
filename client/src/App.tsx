@@ -184,6 +184,25 @@ function writeOfflineSnapshot(snapshot: OfflineSnapshot) {
   }
 }
 
+function formatBallLabel(ball: Pick<Ball, 'over' | 'ball'>) {
+  // API `over` is 1-based (over 1 = first over). Display standard cricket notation: 0.1..0.6, 1.1..1.6.
+  return `${Math.max(0, ball.over - 1)}.${ball.ball}`
+}
+
+function mergeBalls(current: Ball[], incoming: Ball[], limit = 100): Ball[] {
+  const bySeq = new Map<number, Ball>()
+  for (const ball of current) bySeq.set(ball.seq, ball)
+  for (const ball of incoming) {
+    const existing = bySeq.get(ball.seq)
+    if (existing && existing.commentary && !ball.commentary) {
+      bySeq.set(ball.seq, { ...ball, commentary: existing.commentary, commentaryPending: false })
+    } else {
+      bySeq.set(ball.seq, ball)
+    }
+  }
+  return [...bySeq.values()].sort((a, b) => b.seq - a.seq).slice(0, limit)
+}
+
 function initials(name: string) {
   return name.split(/\s+/).map((part) => part[0]).join('').slice(0, 3).toUpperCase()
 }
@@ -290,35 +309,35 @@ function App() {
   }, [match, innings, balls, inningsSummaries])
 
   const loadMatch = useCallback(async () => {
-    const response = await fetch('/api/matches/demo')
+    const response = await fetch('/api/matches/demo', { cache: 'no-store' })
     if (!response.ok) throw new Error('Unable to load match details')
     const data = await response.json()
     setMatch(data)
   }, [])
 
   const loadScorecard = useCallback(async () => {
-    const response = await fetch('/api/matches/demo/scorecard')
+    const response = await fetch('/api/matches/demo/scorecard', { cache: 'no-store' })
     if (!response.ok) throw new Error('Unable to load the scorecard')
     const data = await response.json()
     setInnings(data.innings ?? [])
   }, [])
 
   const loadChat = useCallback(async () => {
-    const response = await fetch('/api/matches/demo/chat?limit=50')
+    const response = await fetch('/api/matches/demo/chat?limit=50', { cache: 'no-store' })
     if (!response.ok) throw new Error('Unable to load match chat')
     const data = await response.json()
     setChatMessages(data.messages ?? [])
   }, [])
 
   const loadLeaderboard = useCallback(async () => {
-    const response = await fetch('/api/matches/demo/leaderboard')
+    const response = await fetch('/api/matches/demo/leaderboard', { cache: 'no-store' })
     if (!response.ok) throw new Error('Unable to load leaderboard')
     const data = await response.json()
     setLeaderboard(data.leaderboard ?? [])
   }, [])
 
   const loadInningsSummaries = useCallback(async () => {
-    const response = await fetch('/api/matches/demo/summaries?limit=5')
+    const response = await fetch('/api/matches/demo/summaries?limit=5', { cache: 'no-store' })
     if (!response.ok) throw new Error('Unable to load innings highlights')
     const data = await response.json()
     setInningsSummaries(data.summaries ?? [])
@@ -329,7 +348,10 @@ function App() {
     let socket: WebSocket | null = null
     let reconnectTimer: number | undefined
     let refreshTimer: number | undefined
+    let watchdogTimer: number | undefined
     let reconnectAttempts = 0
+    let lastActivityAt = Date.now()
+    let catchingUp = false
 
     const nextReconnectDelay = () => {
       const base = Math.min(15_000, 1000 * 2 ** Math.min(reconnectAttempts, 4))
@@ -337,31 +359,122 @@ function App() {
       return base + Math.floor(Math.random() * 500)
     }
 
+    const scheduleRefresh = () => {
+      window.clearTimeout(refreshTimer)
+      refreshTimer = window.setTimeout(() => {
+        void Promise.all([loadMatch(), loadScorecard()])
+          .then(() => { if (!cancelled) setError('') })
+          .catch((caught: unknown) => {
+            if (!cancelled) setError(caught instanceof Error ? caught.message : 'Unable to refresh match data')
+          })
+      }, 120)
+    }
+
+    const handleLiveBallEffects = (ball: Ball) => {
+      const nextEvent: MatchEvent | null = ball.wicket
+        ? {
+            seq: ball.seq,
+            kind: 'wicket',
+            batter: ball.wicket.playerOut,
+            bowler: ball.bowler,
+            detail: `${ball.wicket.playerOut} · ${ball.wicket.kind} (${ball.bowler})`,
+          }
+        : ball.runs === 6
+          ? {
+              seq: ball.seq,
+              kind: 'six',
+              batter: ball.batter,
+              bowler: ball.bowler,
+              detail: `${ball.batter} clears the rope off ${ball.bowler}`,
+            }
+          : ball.runs === 4
+            ? {
+                seq: ball.seq,
+                kind: 'four',
+                batter: ball.batter,
+                bowler: ball.bowler,
+                detail: `${ball.batter} finds the boundary off ${ball.bowler}`,
+              }
+            : null
+      if (nextEvent) {
+        setMatchEvent(nextEvent)
+        window.clearTimeout(eventTimer.current)
+        eventTimer.current = window.setTimeout(() => setMatchEvent(null), 2400)
+      }
+      if (ball.wicket && alertsEnabledRef.current && 'Notification' in window && Notification.permission === 'granted') {
+        const title = `WICKET! ${ball.wicket.playerOut}`
+        const options: NotificationOptions = {
+          body: `${ball.wicket.kind} b ${ball.bowler} · Over ${formatBallLabel(ball)}`,
+          icon: '/icon-192.png',
+          tag: `wicket-${ball.seq}`,
+        }
+        if ('serviceWorker' in navigator) {
+          void navigator.serviceWorker.ready
+            .then((registration) => registration.showNotification(title, options))
+            .catch(() => {
+              try { new Notification(title, options) } catch { /* ignore */ }
+            })
+        } else {
+          try { new Notification(title, options) } catch { /* ignore */ }
+        }
+      }
+    }
+
+    const catchUpMissedBalls = async () => {
+      if (cancelled || catchingUp || !navigator.onLine) return
+      catchingUp = true
+      try {
+        const response = await fetch(`/api/matches/demo/balls?since=${lastSeq.current}&limit=100`, { cache: 'no-store' })
+        if (!response.ok) return
+        const data = await readJsonResponse<{ balls?: Ball[] }>(response)
+        const missed = data?.balls ?? []
+        if (!cancelled && missed.length > 0) {
+          lastActivityAt = Date.now()
+          const latestMissed = missed.at(-1)!
+          if (latestMissed.seq > lastSeq.current) lastSeq.current = latestMissed.seq
+          setBalls((current) => mergeBalls(current, missed))
+          scheduleRefresh()
+        }
+      } catch {
+        // Watchdog will retry on next tick or reconnect.
+      } finally {
+        catchingUp = false
+      }
+    }
+
     const loadHistory = async () => {
-      const matchResponse = await fetch('/api/matches/demo')
+      const matchResponse = await fetch('/api/matches/demo', { cache: 'no-store' })
       if (!matchResponse.ok) throw new Error('Unable to load current match sequence')
       const matchData = await matchResponse.json()
       const since = Math.max(0, Number(matchData.lastSeq) - 100)
-      const response = await fetch(`/api/matches/demo/balls?since=${since}&limit=100`)
+      const response = await fetch(`/api/matches/demo/balls?since=${since}&limit=100`, { cache: 'no-store' })
       if (!response.ok) throw new Error('Unable to load ball-by-ball history')
       const data = await response.json()
       if (!cancelled && data.balls?.length) {
         const history = data.balls as Ball[]
-        setBalls(history.slice().reverse())
-        lastSeq.current = history.at(-1)!.seq
+        setBalls((current) => mergeBalls(current, history))
+        lastSeq.current = Math.max(lastSeq.current, history.at(-1)!.seq)
       }
     }
 
     const connect = () => {
       if (cancelled) return
+      if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) {
+        return
+      }
       setStatus(lastSeq.current ? 'reconnecting' : 'connecting')
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-      socket = new WebSocket(`${protocol}//${window.location.host}/ws?matchId=demo&since=${lastSeq.current}`)
-      socket.onopen = () => {
+      const currentSocket = new WebSocket(`${protocol}//${window.location.host}/ws?matchId=demo&since=${lastSeq.current}`)
+      socket = currentSocket
+      currentSocket.onopen = () => {
+        if (cancelled || socket !== currentSocket) return
         reconnectAttempts = 0
+        lastActivityAt = Date.now()
         setStatus('live')
       }
-      socket.onmessage = (event) => {
+      currentSocket.onmessage = (event) => {
+        if (cancelled || socket !== currentSocket) return
+        lastActivityAt = Date.now()
         let message:
           | Ball
           | (ChatMessage & { type: 'chat' })
@@ -375,63 +488,13 @@ function App() {
         }
         if (message.type === 'ball' && message.seq && message.seq > lastSeq.current) {
           const ball = message as Ball
+          const isGap = lastSeq.current > 0 && ball.seq > lastSeq.current + 1
           lastSeq.current = ball.seq
-          setBalls((current) => [{ ...ball, commentaryPending: true }, ...current].slice(0, 100))
-          const nextEvent: MatchEvent | null = ball.wicket
-            ? {
-                seq: ball.seq,
-                kind: 'wicket',
-                batter: ball.wicket.playerOut,
-                bowler: ball.bowler,
-                detail: `${ball.wicket.playerOut} · ${ball.wicket.kind} (${ball.bowler})`,
-              }
-            : ball.runs === 6
-              ? {
-                  seq: ball.seq,
-                  kind: 'six',
-                  batter: ball.batter,
-                  bowler: ball.bowler,
-                  detail: `${ball.batter} clears the rope off ${ball.bowler}`,
-                }
-              : ball.runs === 4
-                ? {
-                    seq: ball.seq,
-                    kind: 'four',
-                    batter: ball.batter,
-                    bowler: ball.bowler,
-                    detail: `${ball.batter} finds the boundary off ${ball.bowler}`,
-                  }
-                : null
-          if (nextEvent) {
-            setMatchEvent(nextEvent)
-            window.clearTimeout(eventTimer.current)
-            eventTimer.current = window.setTimeout(() => setMatchEvent(null), 2400)
-          }
-          if (ball.wicket && alertsEnabledRef.current && 'Notification' in window && Notification.permission === 'granted') {
-            const title = `WICKET! ${ball.wicket.playerOut}`
-            const options: NotificationOptions = {
-              body: `${ball.wicket.kind} b ${ball.bowler} · Over ${ball.over}.${ball.ball}`,
-              icon: '/icon-192.png',
-              tag: `wicket-${ball.seq}`,
-            }
-            if ('serviceWorker' in navigator) {
-              void navigator.serviceWorker.ready
-                .then((registration) => registration.showNotification(title, options))
-                .catch(() => {
-                  try { new Notification(title, options) } catch { /* ignore */ }
-                })
-            } else {
-              try { new Notification(title, options) } catch { /* ignore */ }
-            }
-          }
-          window.clearTimeout(refreshTimer)
-          refreshTimer = window.setTimeout(() => {
-            void Promise.all([loadMatch(), loadScorecard()])
-              .then(() => setError(''))
-              .catch((caught: unknown) => {
-                setError(caught instanceof Error ? caught.message : 'Unable to refresh match data')
-              })
-          }, 120)
+          const incomingBall: Ball = ball.commentary ? ball : { ...ball, commentaryPending: true }
+          setBalls((current) => mergeBalls(current, [incomingBall]))
+          if (isGap) void catchUpMissedBalls()
+          handleLiveBallEffects(ball)
+          scheduleRefresh()
         } else if (message.type === 'chat' && message.id && message.userName) {
           const chat = message as ChatMessage & { type: 'chat' }
           setChatMessages((current) => current.some((item) => item.id === chat.id)
@@ -449,12 +512,36 @@ function App() {
           ].slice(0, 5))
         }
       }
-      socket.onclose = () => {
-        if (cancelled) return
+      currentSocket.onclose = () => {
+        if (cancelled || socket !== currentSocket) return
+        socket = null
         setStatus('reconnecting')
+        window.clearTimeout(reconnectTimer)
         reconnectTimer = window.setTimeout(connect, nextReconnectDelay())
       }
-      socket.onerror = () => socket?.close()
+      currentSocket.onerror = () => currentSocket.close()
+    }
+
+    const forceReconnect = () => {
+      if (cancelled || !navigator.onLine) return
+      const stale = socket
+      socket = null
+      stale?.close()
+      window.clearTimeout(reconnectTimer)
+      reconnectAttempts = 0
+      void catchUpMissedBalls().finally(() => {
+        if (!cancelled) connect()
+      })
+    }
+
+    const onVisibilityOrOnline = () => {
+      if (cancelled || document.hidden || !navigator.onLine) return
+      const idleMs = Date.now() - lastActivityAt
+      if (!socket || socket.readyState !== WebSocket.OPEN || idleMs > 6000) {
+        forceReconnect()
+      } else {
+        void catchUpMissedBalls()
+      }
     }
 
     const bootstrap = () => {
@@ -462,23 +549,41 @@ function App() {
         .then(() => {
           if (cancelled) return
           setError('')
+          lastActivityAt = Date.now()
           connect()
         })
         .catch((caught: unknown) => {
           if (cancelled) return
           setError(caught instanceof Error ? caught.message : 'Unable to connect')
           setStatus('reconnecting')
+          window.clearTimeout(reconnectTimer)
           reconnectTimer = window.setTimeout(bootstrap, nextReconnectDelay())
         })
     }
     bootstrap()
 
+    // Stall watchdog: detects silent/half-open proxy WebSockets and catches up missed balls.
+    watchdogTimer = window.setInterval(() => {
+      if (cancelled || document.hidden || !navigator.onLine) return
+      const idleMs = Date.now() - lastActivityAt
+      if (idleMs > 6000) void catchUpMissedBalls()
+      if (idleMs > 12_000) forceReconnect()
+    }, 4000)
+
+    document.addEventListener('visibilitychange', onVisibilityOrOnline)
+    window.addEventListener('online', onVisibilityOrOnline)
+
     return () => {
       cancelled = true
       if (reconnectTimer) window.clearTimeout(reconnectTimer)
+      if (watchdogTimer) window.clearInterval(watchdogTimer)
       window.clearTimeout(refreshTimer)
       window.clearTimeout(eventTimer.current)
-      socket?.close()
+      document.removeEventListener('visibilitychange', onVisibilityOrOnline)
+      window.removeEventListener('online', onVisibilityOrOnline)
+      const current = socket
+      socket = null
+      current?.close()
     }
   }, [loadChat, loadInningsSummaries, loadLeaderboard, loadMatch, loadScorecard])
 
@@ -880,7 +985,7 @@ function App() {
               <div className="recent-over">
                 <div className="section-title">
                   <h2>Latest delivery</h2>
-                  {latestBall && <span>Over {latestBall.over}</span>}
+                  {latestBall && <span>{formatBallLabel(latestBall)}</span>}
                 </div>
                 {latestBall ? (
                   <div className="latest-delivery">
@@ -966,7 +1071,7 @@ function App() {
                         {ball.wicket ? 'W' : ball.totalRuns}
                       </span>
                       <div>
-                        <b>{ball.over}.{ball.ball} · {formatDelivery(ball)}</b>
+                        <b>{formatBallLabel(ball)} · {formatDelivery(ball)}</b>
                         <p>{ball.batter} facing {ball.bowler}</p>
                         {ball.commentary && <p>{ball.commentary}</p>}
                         {!ball.commentary && ball.commentaryPending && <p>Generating commentary…</p>}
