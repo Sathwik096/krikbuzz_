@@ -1,7 +1,10 @@
 # Krikbuzz Live
 
-Real-time cricket match centre: live scoreboard, ball-by-ball feed, predictions, fan chat and AI.
-Status: **Days 1-5 implemented** (auth, live feed/replay, predictions, leaderboard, fan chat, AI features and Redis WebSocket fan-out).
+**Live Demo:** https://krikbuzz-live-ly5y.onrender.com/  
+**Architecture Guide:** [ARCHITECTURE.md](./ARCHITECTURE.md)
+
+Real-time cricket match centre: live scoreboard, ball-by-ball feed (0-based `0.1` notation), Google-style `4` / `6` / `W` live animations, over predictions, leaderboard, moderated fan chat, Ask the Match (text + voice), wicket notifications, and offline-ready PWA support.
+Status: **Production deployed & verified** (auth, live feed/replay, predictions, leaderboard, fan chat, AI features, innings summaries, Redis WebSocket fan-out, animations, PWA, wicket alerts, and voice Q&A).
 
 ## Stack
 Node 20+, Express, TypeScript, MySQL 8 (`mysql2`), Vitest + Supertest, WebSocket (`ws`), React + Vite.
@@ -66,7 +69,7 @@ When running more than one API instance, only one should run the ball simulator.
   ```
   Runs the multi-stage `Dockerfile`, MySQL 8, and Caddy (automatic HTTPS + WebSocket upgrades on `/ws`).
 - **Render Free + TiDB Cloud Starter (no credit card):**
-  Deploy using `render.yaml`, set `DATABASE_URL` (with `DB_SSL=true`), `ADMIN_EMAIL`, and `ADMIN_PASSWORD`. Consider setting `SIM_INTERVAL_MS=5000` (or higher) and `AI_COMMENTARY=false` to conserve database writes and Gemini quota.
+  Deploy using `render.yaml` (`region: singapore`, `SIM_INTERVAL_MS=2500`, `DB_SSL=true`), set `DATABASE_URL`, `ADMIN_EMAIL`, and `ADMIN_PASSWORD`. Set `AI_COMMENTARY=false` (default in `render.yaml`) to conserve Gemini free-tier quota, or set `GEMINI_API_KEY` + `AI_COMMENTARY=true` for live LLM commentary, moderation, and question classification.
 - **Standalone Docker:** `docker build -t krikbuzz-live .` builds the React client and Node server into a single non-root image that applies `schema.sql` idempotently on startup before executing `node dist/index.js`.
 
 ## Data model decisions
