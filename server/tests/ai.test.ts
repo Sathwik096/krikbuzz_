@@ -17,6 +17,9 @@ describe('AI feature fallbacks', () => {
       intent: 'player_runs',
       player: 'Arjun Rao',
     });
+    expect(classifyQuestionLocally('Who is currently batting?', players)).toEqual({ intent: 'current_batters' });
+    expect(classifyQuestionLocally('Who is bowling right now?', players)).toEqual({ intent: 'current_bowler' });
+    expect(classifyQuestionLocally('Who took the most wickets?', players)).toEqual({ intent: 'top_bowler' });
     expect(classifyQuestionLocally('What is the weather?', players)).toEqual({ intent: 'unsupported' });
   });
 

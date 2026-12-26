@@ -50,6 +50,36 @@ export function askRouter(pool: Pool, classify: QuestionClassifier = classifyQue
             : `There is no batting data for ${intent.player} in the current innings.`;
           break;
         }
+        case 'current_batters': {
+          const active = innings.batters.filter((batter) => !batter.out);
+          if (innings.wickets >= 10 || active.length === 0) {
+            answer = `All wickets have fallen in innings ${innings.innings}; the innings is complete.`;
+          } else if (active.length === 1) {
+            const b = active[0];
+            answer = `${b.name} (${b.runs} off ${b.balls}) is currently at the crease; the next batter has not faced a ball yet.`;
+          } else {
+            const pair = active.slice(-2).map((b) => `${b.name} (${b.runs} off ${b.balls})`);
+            answer = `${pair.join(' and ')} are currently batting in innings ${innings.innings}.`;
+          }
+          break;
+        }
+        case 'current_bowler': {
+          const bowler = innings.bowlers.find((entry) => entry.name === lastBall.bowler);
+          answer = bowler
+            ? `${bowler.name} is currently bowling (${bowler.overs} overs, ${bowler.runs} runs, ${bowler.wickets} wicket${bowler.wickets === 1 ? '' : 's'}).`
+            : `${lastBall.bowler} is currently bowling.`;
+          break;
+        }
+        case 'top_bowler': {
+          const topWickets = innings.bowlers.length ? Math.max(...innings.bowlers.map((bowler) => bowler.wickets)) : 0;
+          if (topWickets <= 0) {
+            answer = 'No wickets have been credited to a bowler yet in the current innings.';
+          } else {
+            const leaders = innings.bowlers.filter((bowler) => bowler.wickets === topWickets).map((bowler) => bowler.name);
+            answer = `${leaders.join(' and ')} ${leaders.length === 1 ? 'is' : 'are'} the leading wicket-taker${leaders.length === 1 ? '' : 's'} with ${topWickets} wicket${topWickets === 1 ? '' : 's'} in the current innings.`;
+          }
+          break;
+        }
         case 'wickets':
           answer = `${innings.wickets} wicket${innings.wickets === 1 ? '' : 's'} ha${innings.wickets === 1 ? 's' : 've'} fallen in the current innings.`;
           break;
@@ -60,7 +90,7 @@ export function askRouter(pool: Pool, classify: QuestionClassifier = classifyQue
           answer = `${innings.overs} overs have been completed in the current innings.`;
           break;
         case 'unsupported':
-          answer = 'I can only answer questions supported by the match scorecard, such as the current score, run rate, wickets, overs, or top scorer.';
+          answer = 'I can only answer questions supported by the match scorecard, such as the current score, run rate, wickets, overs, top scorer, current batters, current bowler, or top bowler.';
           break;
       }
 

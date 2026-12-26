@@ -8,6 +8,9 @@ export type QuestionIntent =
   | { intent: 'current_score' }
   | { intent: 'top_scorer' }
   | { intent: 'player_runs'; player: string }
+  | { intent: 'current_batters' }
+  | { intent: 'current_bowler' }
+  | { intent: 'top_bowler' }
   | { intent: 'wickets' }
   | { intent: 'run_rate' }
   | { intent: 'overs' }
@@ -137,6 +140,15 @@ export function classifyQuestionLocally(question: string, players: string[]): Qu
 
   if (player && /\bruns?\b/.test(normalized)) return { intent: 'player_runs', player };
   if (/\b(top|highest|leading)\s+scor(er|ing)\b|\bmost runs\b/.test(normalized)) return { intent: 'top_scorer' };
+  if (/\b(top|best|leading)\s+bowler\b|\b(most|highest|leading)\s+wickets?\b|\bwicket\s*taker\b/.test(normalized)) {
+    return { intent: 'top_bowler' };
+  }
+  if (/\bwho\b.*\b(batting|bat|at the crease|on strike|not out)\b|\bcurrent\s+batters?\b|\bbatters?\s+at\s+the\s+crease\b/.test(normalized)) {
+    return { intent: 'current_batters' };
+  }
+  if (/\bwho\b.*\b(bowling|bowl|bowled)\b|\bcurrent\s+bowler\b/.test(normalized)) {
+    return { intent: 'current_bowler' };
+  }
   if (/\brun rate\b|\brr\b/.test(normalized)) return { intent: 'run_rate' };
   if (/\bwickets?\b/.test(normalized)) return { intent: 'wickets' };
   if (/\bovers?\b/.test(normalized)) return { intent: 'overs' };
@@ -150,7 +162,7 @@ export const classifyQuestion: QuestionClassifier = async (question, players) =>
 
   try {
     const content = await complete(
-      `Classify the user's cricket-match question. Return JSON only with intent and, only for player_runs, player. Valid intents: current_score, top_scorer, player_runs, wickets, run_rate, overs, unsupported. For player_runs use exactly one player name from the supplied list. If unsupported or ambiguous, choose unsupported. Do not answer the question. Players: ${JSON.stringify(players)}. Question: ${JSON.stringify(question)}`,
+      `Classify the user's cricket-match question. Return JSON only with intent and, only for player_runs, player. Valid intents: current_score, top_scorer, player_runs, current_batters, current_bowler, top_bowler, wickets, run_rate, overs, unsupported. For player_runs use exactly one player name from the supplied list. If unsupported or ambiguous, choose unsupported. Do not answer the question. Players: ${JSON.stringify(players)}. Question: ${JSON.stringify(question)}`,
       2500,
     );
     const parsed = JSON.parse(content) as { intent?: unknown; player?: unknown };
@@ -161,8 +173,9 @@ export const classifyQuestion: QuestionClassifier = async (question, players) =>
       return knownPlayer ? { intent, player: knownPlayer } : fallback;
     }
     if (
-      intent === 'current_score' || intent === 'top_scorer' || intent === 'wickets' ||
-      intent === 'run_rate' || intent === 'overs' || intent === 'unsupported'
+      intent === 'current_score' || intent === 'top_scorer' ||
+      intent === 'current_batters' || intent === 'current_bowler' || intent === 'top_bowler' ||
+      intent === 'wickets' || intent === 'run_rate' || intent === 'overs' || intent === 'unsupported'
     ) return { intent };
     throw new Error('Gemini returned an invalid question intent');
   } catch (err) {

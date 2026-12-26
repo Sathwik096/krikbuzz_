@@ -804,7 +804,7 @@ function App() {
                 <button className="primary-button" type="submit" disabled={!askQuestion.trim() || askBusy}>
                   {askBusy ? 'Checking scorecard…' : 'Ask'}
                 </button>
-                <small>{askQuestion.length}/300 · Try asking for the score, run rate, wickets, or top scorer.</small>
+                <small>{askQuestion.length}/300 · Try asking for the score, who is batting/bowling, top scorer, top bowler, run rate, or wickets.</small>
               </form>
               {askAnswer && <p className="ask-answer" role="status">{askAnswer}</p>}
               {askError && <p className="inline-error" role="alert">{askError}</p>}
